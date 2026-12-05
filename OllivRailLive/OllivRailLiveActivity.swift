@@ -9,6 +9,7 @@ struct OllivRailLiveBundle: WidgetBundle {
         TrainLiveActivity()
         NextTrainWidget()
         DepartureBoardWidget()
+        FavoritesWidget()
         TicketControl()
         ClubCardControl()
     }
@@ -718,5 +719,67 @@ struct DepartureBoardView: View {
             Spacer(minLength: 0)
         }
         .widgetURL(entry.train.map { tripLink($0.ticketID) })
+    }
+}
+
+
+// MARK: - Trajets favoris
+
+struct FavoritesEntry: TimelineEntry { let date: Date; let snapshot: FavoriteRoutesSnapshot? }
+
+struct FavoritesProvider: TimelineProvider {
+    func placeholder(in context: Context) -> FavoritesEntry {
+        FavoritesEntry(date: Date(), snapshot: FavoriteRoutesSnapshot(routes: [.init(from: "Paris Gare de Lyon", to: "Montpellier Saint-Roch", departures: [
+            .init(departure: Date().addingTimeInterval(1800), arrival: Date().addingTimeInterval(13000), train: "6205", eligible: true)])], updatedAt: Date()))
+    }
+    func getSnapshot(in context: Context, completion: @escaping (FavoritesEntry) -> Void) {
+        completion(context.isPreview ? placeholder(in: context) : FavoritesEntry(date: Date(), snapshot: FavoriteRoutesSnapshot.load()))
+    }
+    func getTimeline(in context: Context, completion: @escaping (Timeline<FavoritesEntry>) -> Void) {
+        let now = Date()
+        let entries = stride(from: 0, to: 6, by: 1).map { FavoritesEntry(date: now.addingTimeInterval(Double($0) * 600), snapshot: FavoriteRoutesSnapshot.load()) }
+        completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(3600))))
+    }
+}
+
+struct FavoritesWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "NextStopFavorites", provider: FavoritesProvider()) { entry in
+            FavoritesView(entry: entry).containerBackground(Color.black, for: .widget)
+        }
+        .configurationDisplayName("Trajets favoris")
+        .description("Les prochains départs de tes trajets favoris.")
+        .supportedFamilies([.systemMedium, .systemLarge])
+    }
+}
+
+struct FavoritesView: View {
+    let entry: FavoritesEntry
+    @Environment(\.widgetFamily) private var family
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let routes = entry.snapshot?.routes, !routes.isEmpty {
+                ForEach(routes.prefix(family == .systemLarge ? 3 : 1), id: \.self) { r in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("\(r.from) → \(r.to)").font(.caption.weight(.semibold)).foregroundStyle(gold).lineLimit(1)
+                        let next = r.departures.filter { $0.departure > entry.date }
+                        if next.isEmpty { Text("Aucun départ proche").font(.caption2).foregroundStyle(.secondary) }
+                        ForEach(next.prefix(3), id: \.self) { d in
+                            HStack(spacing: 6) {
+                                Text(hhmm(d.departure)).font(.subheadline.bold()).monospacedDigit()
+                                Text("→ \(hhmm(d.arrival))").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                Text(d.train).font(.caption2).foregroundStyle(.secondary)
+                                Spacer(minLength: 0)
+                                if d.eligible { Text("MAX").font(.caption2.bold()).foregroundStyle(.black).padding(.horizontal, 4).background(gold, in: Capsule()) }
+                            }
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+            } else {
+                Text("Ajoute un trajet favori dans NextStop › Rechercher un trajet.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .foregroundStyle(.white)
     }
 }
