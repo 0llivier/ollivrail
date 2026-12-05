@@ -34,7 +34,7 @@ jobs:
 
   build:
     needs: bootstrap
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
     env:
       PROJECT: OllivRail.xcodeproj
