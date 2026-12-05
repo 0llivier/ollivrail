@@ -4,7 +4,10 @@ import ActivityKit
 
 @main
 struct OllivRailLiveBundle: WidgetBundle {
-    var body: some Widget { TrainLiveActivity() }
+    var body: some Widget {
+        TrainLiveActivity()
+        NextTrainWidget()
+    }
 }
 
 private let gold = Color(red: 0.90, green: 0.76, blue: 0.48)
@@ -299,5 +302,115 @@ private struct TripProgress: View {
             .frame(maxHeight: .infinity, alignment: .center)
         }
         .frame(height: 20)
+    }
+}
+
+
+// MARK: - Widget « Prochain train » (écran d'accueil)
+
+struct NextTrainEntry: TimelineEntry {
+    let date: Date
+    let train: NextTrainSnapshot?
+}
+
+struct NextTrainProvider: TimelineProvider {
+    func placeholder(in context: Context) -> NextTrainEntry {
+        NextTrainEntry(date: Date(), train: NextTrainSnapshot(
+            ticketID: "demo", trainLabel: "TGV INOUI 6275", origin: "Paris Gare de Lyon", destination: "Montpellier Sud de France",
+            departure: Date().addingTimeInterval(3600), arrival: Date().addingTimeInterval(3 * 3600 + 720),
+            platform: "9", coach: "8", seat: "848", delayMinutes: 0, cancelled: false, updatedAt: Date()))
+    }
+    func getSnapshot(in context: Context, completion: @escaping (NextTrainEntry) -> Void) {
+        completion(context.isPreview ? placeholder(in: context) : NextTrainEntry(date: Date(), train: NextTrainSnapshot.load()))
+    }
+    func getTimeline(in context: Context, completion: @escaping (Timeline<NextTrainEntry>) -> Void) {
+        let now = Date()
+        let train = NextTrainSnapshot.load().flatMap { $0.arrival.addingTimeInterval(Double($0.delayMinutes) * 60) > now ? $0 : nil }
+        var dates = [now]
+        if let train {
+            let dep = train.departure.addingTimeInterval(Double(train.delayMinutes) * 60)
+            let arr = train.arrival.addingTimeInterval(Double(train.delayMinutes) * 60)
+            dates += [dep, arr].filter { $0 > now }
+        }
+        let entries = dates.map { NextTrainEntry(date: $0, train: train) }
+        completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(15 * 60))))
+    }
+}
+
+struct NextTrainWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "NextStopNextTrain", provider: NextTrainProvider()) { entry in
+            NextTrainWidgetView(entry: entry)
+                .containerBackground(for: .widget) { Color.black }
+        }
+        .configurationDisplayName("Prochain train")
+        .description("L'heure, la voie, la voiture et le retard de votre prochain train.")
+        .supportedFamilies([.systemSmall, .systemMedium])
+    }
+}
+
+struct NextTrainWidgetView: View {
+    let entry: NextTrainEntry
+    @Environment(\.widgetFamily) private var family
+    private let ivory = Color(red: 0.96, green: 0.94, blue: 0.89)
+
+    private func dayLabel(_ date: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(date) { return "Aujourd’hui" }
+        if cal.isDateInTomorrow(date) { return "Demain" }
+        let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR"); f.timeZone = TimeZone(identifier: "Europe/Paris")
+        f.dateFormat = "EEE d MMM"
+        return f.string(from: date).capitalized
+    }
+    private func short(_ station: String) -> String {
+        station.replacingOccurrences(of: " Gare de ", with: " ")
+               .replacingOccurrences(of: " Sud de France", with: " SdF")
+    }
+
+    var body: some View {
+        if let t = entry.train {
+            let realDep = t.departure.addingTimeInterval(Double(t.delayMinutes) * 60)
+            let onBoard = entry.date >= realDep
+            VStack(alignment: .leading, spacing: family == .systemSmall ? 4 : 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "tram.fill").font(.caption2).foregroundStyle(gold)
+                    Text(onBoard ? "En route" : dayLabel(t.departure)).font(.caption2.weight(.semibold)).foregroundStyle(gold)
+                    Spacer(minLength: 0)
+                    if t.cancelled {
+                        Text("Supprimé").font(.caption2.weight(.bold)).foregroundStyle(.red)
+                    } else if t.delayMinutes > 0 {
+                        Text("+\(t.delayMinutes) min").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                    }
+                }
+                Text(onBoard ? hhmm(t.arrival.addingTimeInterval(Double(t.delayMinutes) * 60)) : hhmm(realDep))
+                    .font(.system(size: family == .systemSmall ? 34 : 38, weight: .semibold, design: .rounded))
+                    .monospacedDigit().foregroundStyle(t.cancelled ? .red : ivory)
+                    .strikethrough(t.cancelled)
+                Text(onBoard ? "Arrivée · " + short(t.destination) : short(t.origin) + " → " + short(t.destination))
+                    .font(.caption.weight(.medium)).foregroundStyle(ivory.opacity(0.85)).lineLimit(family == .systemSmall ? 2 : 1)
+                Spacer(minLength: 0)
+                HStack(spacing: 6) {
+                    if !onBoard { pill("Voie", t.platform ?? "–") }
+                    if !t.coach.isEmpty { pill("Voit.", t.coach) }
+                    if family != .systemSmall, !t.seat.isEmpty { pill("Pl.", t.seat) }
+                    if family != .systemSmall { Spacer(minLength: 0); Text(t.trainLabel).font(.caption2).foregroundStyle(ivory.opacity(0.6)).lineLimit(1) }
+                }
+            }
+            .widgetURL(tripLink(t.ticketID))
+        } else {
+            VStack(spacing: 8) {
+                Image(systemName: "tram").font(.title2).foregroundStyle(gold)
+                Text("Aucun train prévu").font(.footnote.weight(.semibold)).foregroundStyle(ivory)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func pill(_ title: String, _ value: String) -> some View {
+        HStack(spacing: 3) {
+            Text(title).font(.system(size: 10, weight: .medium)).foregroundStyle(ivory.opacity(0.7))
+            Text(value).font(.system(size: 12, weight: .bold)).monospacedDigit().foregroundStyle(.black)
+                .padding(.horizontal, 5).padding(.vertical, 1)
+                .background(gold, in: RoundedRectangle(cornerRadius: 4))
+        }
     }
 }
