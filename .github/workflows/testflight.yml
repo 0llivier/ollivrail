@@ -34,7 +34,7 @@ jobs:
 
   build:
     needs: bootstrap
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 45
     env:
       PROJECT: OllivRail.xcodeproj
@@ -47,7 +47,12 @@ jobs:
 
       - name: Choisir la dernière version d'Xcode
         run: |
-          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | grep -v -i beta | sort -V | tail -1)"
+          ls -d /Applications/Xcode*.app
+          # Xcode 27 minimum : sinon l'appli n'est pas adaptée à l'écran de l'iPhone Duo.
+          XC="$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -v -i beta | sort -V | tail -1)"
+          [ -n "$XC" ] || XC="$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)"
+          [ -n "$XC" ] || { echo "::error::Aucun Xcode 27 sur ce Mac GitHub"; exit 1; }
+          sudo xcode-select -s "$XC"
           xcodebuild -version
 
       - name: Clé App Store Connect
