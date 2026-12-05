@@ -106,6 +106,9 @@ struct OnWayWorkspace: View {
                 if !railDebug.isEmpty { Text("Tracé : " + railDebug).font(.caption2).foregroundStyle(.secondary) }
                 if mode == 0 { mapControlsRow }
                 topPanel
+                if let trip = currentTicket, trip.departure <= clock.timeIntervalSince1970 + 60, trip.arrival >= clock.timeIntervalSince1970 - 1800 {
+                    TripProgressCard(ticket: trip)
+                }
                 OnboardPortalCard()
                 if tracker.isRunning { runningBar }
                 HStack {

@@ -1,3 +1,4 @@
+import EventKit
 import SwiftUI
 import Network
 import Charts
@@ -172,6 +173,8 @@ struct AccountView: View {
     @State private var selectedAccount: TicketAccountProvider?
     @StateObject private var profile = OwnerProfile()
     @State private var calendarOn = CalendarSync.enabled
+    @State private var calendarChoice = CalendarSync.choice
+    @State private var calendars: [EKCalendar] = []
     @AppStorage("nextstop.leaveReminder") private var leaveReminder = true
     @AppStorage("nextstop.stopAlerts") private var stopAlerts = true
     @AppStorage("nextstop.autoOnboard") private var autoOnboard = true
@@ -220,6 +223,16 @@ struct AccountView: View {
                     Toggle(isOn: Binding(get: { calendarOn }, set: { on in
                         Task { calendarOn = await CalendarSync.setEnabled(on) }
                     })) { Label("Ajouter mes trajets au Calendrier", systemImage: "calendar.badge.plus") }
+                    if calendarOn {
+                        Picker(selection: $calendarChoice) {
+                            Text("NextStop (créé par l’app)").tag("")
+                            ForEach(calendars, id: \.calendarIdentifier) { cal in
+                                Text(cal.title).tag(cal.calendarIdentifier)
+                            }
+                        } label: { Label("Calendrier", systemImage: "calendar") }
+                        .onAppear { calendars = CalendarSync.writableCalendars() }
+                        .onChange(of: calendarChoice) { _, id in CalendarSync.choice = id }
+                    }
                     Toggle(isOn: $autoOnboard) { Label("Ouvrir le suivi du trajet à bord", systemImage: "tram.fill") }
                     Picker(selection: $arrivalMinutes) {
                         Text("5 min").tag(5); Text("10 min").tag(10); Text("15 min").tag(15)

@@ -599,7 +599,23 @@ import UserNotifications
         return false
     }
 
+    /// Calendar picked by the user (empty: the « NextStop » calendar created by the app).
+    private static let choiceKey = "nextstop.calendarChoice"
+    static var choice: String {
+        get { UserDefaults.standard.string(forKey: choiceKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: choiceKey); sync(TrainLiveActivityManager.lastTickets) }
+    }
+    /// Calendars that can receive events, by title.
+    static func writableCalendars() -> [EKCalendar] {
+        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return [] }
+        let ownID = UserDefaults.standard.string(forKey: calendarKey)
+        return store.calendars(for: .event)
+            .filter { $0.allowsContentModifications && $0.calendarIdentifier != ownID }
+            .sorted { $0.title.localizedCompare($1.title) == .orderedAscending }
+    }
+
     private static func calendar() -> EKCalendar? {
+        if !choice.isEmpty, let picked = store.calendar(withIdentifier: choice), picked.allowsContentModifications { return picked }
         if let id = UserDefaults.standard.string(forKey: calendarKey), let found = store.calendar(withIdentifier: id) { return found }
         let calendar = EKCalendar(for: .event, eventStore: store)
         calendar.title = "NextStop"
@@ -631,7 +647,8 @@ import UserNotifications
             let title = "🚆 \(label) · \(t.origin) → \(t.destination)"
             let notes = [t.coach.isEmpty ? nil : "Voiture \(t.coach)", t.seat.isEmpty ? nil : "Place \(t.seat)",
                          t.fareName.isEmpty ? nil : t.fareName].compactMap { $0 }.joined(separator: " · ")
-            if event.title == title, event.startDate == t.departureDate, event.endDate == t.arrivalDate, event.notes == notes { continue }
+            if event.title == title, event.startDate == t.departureDate, event.endDate == t.arrivalDate, event.notes == notes,
+               event.calendar?.calendarIdentifier == calendar.calendarIdentifier { continue }
             event.calendar = calendar
             event.title = title
             event.startDate = t.departureDate

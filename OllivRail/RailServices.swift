@@ -729,3 +729,54 @@ struct DataUsageBlock: View {
         }
     }
 }
+
+/// « Mon trajet » : pourcentage parcouru et restant, barre, temps restant et arrivée.
+struct TripProgressCard: View {
+    let ticket: Ticket
+    @ObservedObject var portal = OnboardPortal.shared
+    @State private var depDelay = 0
+    @State private var arrDelay = 0
+    private let gold = Color(red: 0.90, green: 0.76, blue: 0.48)
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            let now = context.date
+            let start = ticket.departureDate.addingTimeInterval(Double(depDelay) * 60)
+            let end = max(start.addingTimeInterval(60), ticket.arrivalDate.addingTimeInterval(Double(arrDelay) * 60))
+            let ratio = min(1, max(0, now.timeIntervalSince(start) / end.timeIntervalSince(start)))
+            let left = max(0, end.timeIntervalSince(now))
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Mon trajet").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(Int((ratio * 100).rounded())) % parcouru").font(.subheadline.bold()).monospacedDigit().foregroundStyle(gold)
+                }
+                ProgressView(value: ratio).tint(gold)
+                HStack {
+                    Text(ratio >= 1 ? "Arrivé" : "Reste \(Self.duration(left)) · \(Int(((1 - ratio) * 100).rounded())) %")
+                        .font(.caption).monospacedDigit()
+                    Spacer()
+                    HStack(spacing: 4) {
+                        Text("Arrivée \(end.formatted(.dateTime.hour().minute()))").font(.caption.bold()).monospacedDigit()
+                        if arrDelay > 0 { Text("+\(arrDelay) min").font(.caption.bold()).foregroundStyle(.orange) }
+                    }
+                }
+            }
+            .padding(14)
+            .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 14))
+        }
+        .task(id: ticket.id) {
+            while !Task.isCancelled {
+                let state = await TrainLiveActivityManager.liveState(for: ticket)
+                depDelay = max(0, state.departureDelayMinutes)
+                // On board, the train's Wi-Fi gives the most precise delay.
+                arrDelay = max(0, portal.provider != nil ? (portal.delayMinutes ?? state.delayMinutes) : state.delayMinutes)
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+    }
+    static func duration(_ seconds: TimeInterval) -> String {
+        let m = Int((seconds / 60).rounded())
+        return m >= 60 ? "\(m / 60) h \(String(format: "%02d", m % 60))" : "\(m) min"
+    }
+}
