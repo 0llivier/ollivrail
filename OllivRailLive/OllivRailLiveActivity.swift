@@ -1,12 +1,14 @@
 import SwiftUI
 import WidgetKit
 import ActivityKit
+import AppIntents
 
 @main
 struct OllivRailLiveBundle: WidgetBundle {
     var body: some Widget {
         TrainLiveActivity()
         NextTrainWidget()
+        TicketControl()
     }
 }
 
@@ -345,7 +347,7 @@ struct NextTrainWidget: Widget {
         }
         .configurationDisplayName("Prochain train")
         .description("L'heure, la voie, la voiture et le retard de votre prochain train.")
-        .supportedFamilies([.systemSmall, .systemMedium])
+        .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular, .accessoryInline, .accessoryCircular])
     }
 }
 
@@ -368,6 +370,50 @@ struct NextTrainWidgetView: View {
     }
 
     var body: some View {
+        switch family {
+        case .accessoryInline, .accessoryRectangular, .accessoryCircular: lockScreen
+        default: homeScreen
+        }
+    }
+
+    /// Lock screen: departure time, platform and delay, readable at a glance.
+    @ViewBuilder private var lockScreen: some View {
+        if let t = entry.train {
+            let realDep = t.departure.addingTimeInterval(Double(t.delayMinutes) * 60)
+            let onBoard = entry.date >= realDep
+            let time = hhmm(onBoard ? t.arrival.addingTimeInterval(Double(t.delayMinutes) * 60) : realDep)
+            let extra = t.cancelled ? "Supprimé" : (t.delayMinutes > 0 ? "+\(t.delayMinutes) min" : nil)
+            switch family {
+            case .accessoryInline:
+                Label((onBoard ? "Arrivée " : "") + time + (t.platform.map { " · Voie \($0)" } ?? "") + (extra.map { " · \($0)" } ?? ""),
+                      systemImage: "tram.fill")
+            case .accessoryCircular:
+                ZStack {
+                    AccessoryWidgetBackground()
+                    VStack(spacing: 0) {
+                        Text(onBoard ? "ARR" : (t.platform.map { "V\($0)" } ?? "DÉP")).font(.system(size: 10, weight: .bold))
+                        Text(time).font(.system(size: 13, weight: .semibold)).monospacedDigit().minimumScaleFactor(0.7)
+                    }
+                }
+            default:
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "tram.fill")
+                        Text(onBoard ? "Arrivée " + time : "Départ " + time).font(.headline).monospacedDigit()
+                        if let extra { Text(extra).font(.caption.weight(.bold)) }
+                    }
+                    Text(onBoard ? short(t.destination) : short(t.origin) + " → " + short(t.destination)).font(.caption).lineLimit(1)
+                    Text([t.platform.map { "Voie \($0)" }, t.coach.isEmpty ? nil : "Voit. \(t.coach)", t.seat.isEmpty ? nil : "Pl. \(t.seat)"]
+                            .compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption2).lineLimit(1)
+                }
+            }
+        } else {
+            Label("Aucun train prévu", systemImage: "tram")
+        }
+    }
+
+    @ViewBuilder private var homeScreen: some View {
         if let t = entry.train {
             let realDep = t.departure.addingTimeInterval(Double(t.delayMinutes) * 60)
             let onBoard = entry.date >= realDep
@@ -412,5 +458,20 @@ struct NextTrainWidgetView: View {
                 .padding(.horizontal, 5).padding(.vertical, 1)
                 .background(gold, in: RoundedRectangle(cornerRadius: 4))
         }
+    }
+}
+
+
+// MARK: - Centre de contrôle et bouton Action : « Mon billet »
+
+struct TicketControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "NextStopTicketControl") {
+            ControlWidgetButton(action: OpenURLIntent(URL(string: "ollivrail://ticket")!)) {
+                Label("Mon billet", systemImage: "qrcode")
+            }
+        }
+        .displayName("Mon billet")
+        .description("Ouvre le billet du prochain train en plein écran.")
     }
 }
