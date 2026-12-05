@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="1024" height="1024">
+  <title>OllivRail</title>
+  <defs>
+    <linearGradient id="night" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#12394D"/>
+      <stop offset="1" stop-color="#061421"/>
+    </linearGradient>
+    <linearGradient id="turquoise" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7CF1DE"/>
+      <stop offset="1" stop-color="#26C8C2"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#night)" d="M0 0h100v100H0z"/>
+  <rect x="21" y="13" width="58" height="70" rx="29" fill="none" stroke="url(#turquoise)" stroke-width="7.5"/>
+  <path d="M45 49h10M42.5 61h15M40 73h20" fill="none" stroke="#ECF7F7" stroke-opacity=".78" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M38 84 47 39M62 84 53 39" fill="none" stroke="#ECF7F7" stroke-width="3.4" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,9 @@
+xcuserdata/
+*.xcuserstate
+.DS_Store
+DerivedData/
+build/
+*.p8
+_*.zip
+_*.tgz
+sauvegarde-*/

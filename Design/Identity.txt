@@ -1,0 +1,21 @@
+OLLIVRAIL — IDENTITÉ VISUELLE 1.0
+
+Emblème original dessiné pour OllivRail : un anneau O et deux rails convergents.
+Cet emblème vectoriel ne reprend aucun tracé de marque préexistante.
+L’icône de l’application utilise désormais le logo TGV INOUI choisie par l’utilisateur.
+
+Palette
+- Bleu nuit : #081C2A
+- Surface : #122C3B
+- Turquoise : #50E0CF
+- Texte clair : #ECF7F7
+
+Typographie de l’application : police système arrondie, graisse semibold.
+Le mot-symbole SVG emploie la police système lorsqu’elle est disponible.
+
+Fichiers
+- OllivRail-icon.svg : emblème vectoriel OllivRail, distinct de l’icône actuelle.
+- OllivRail-wordmark.svg : emblème et nom, sur fond transparent.
+- Branding.swift : emblème et mot-symbole dessinés directement par SwiftUI.
+- AppIcon.png : image fournie par l’utilisateur, adaptée à 1024 × 1024 pixels.
+  Voir AppIcon-source.txt pour sa provenance et l’adaptation appliquée.
