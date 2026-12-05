@@ -43,6 +43,11 @@ import ActivityKit
         return data
     }
 
+    /// Signed Wallet card (.pkpass) for the Grand Voyageur Le Club card.
+    static func clubPass(_ body: [String: Any]) async -> Data? {
+        await request("POST", "v1/pass/club", body)
+    }
+
     /// Public tracking link for one trip (no name, coach or seat on the page).
     static func shareLink(tripID: String) async -> URL? {
         guard let deviceToken,

@@ -4,6 +4,7 @@ import ImageIO
 import SwiftUI
 import UIKit
 import Vision
+import PassKit
 
 /// Only display values supplied with the user's original card image. This
 /// record contains no login session, generated code, inferred number or expiry.
@@ -250,8 +251,9 @@ private struct LoyaltyCardCodeView: View {
     var body: some View {
         ScrollView {
             PremiumLoyaltyPass(card: card, image: image, artworkData: artworkData, expanded: true)
-                .padding(.horizontal, 24).padding(.top, 64).padding(.bottom, 24)
+                .padding(.horizontal, 24).padding(.top, 64).padding(.bottom, 16)
                 .frame(maxWidth: .infinity)
+            AddClubCardToWallet(card: card, image: image).padding(.horizontal, 24).padding(.bottom, 24)
         }
         .overlay(alignment: .topTrailing) {
             Button { dismiss() } label: {
@@ -339,4 +341,86 @@ private func crispLoyaltyCode(_ image: UIImage) -> UIImage {
     context.draw(binary, in: CGRect(x: 0, y: 0, width: width * 8, height: height * 8))
     guard let enlarged = context.makeImage() else { return image }
     return UIImage(cgImage: enlarged)
+}
+
+
+// MARK: - Ajouter la carte à Cartes (Wallet)
+
+/// Reads the card's own barcode (Vision), asks the NextStop server to sign a
+/// Wallet store card with it, then offers it to Wallet. Nothing is invented:
+/// if the code cannot be read exactly, no card is created.
+struct AddClubCardToWallet: View {
+    let card: LoyaltyCardRecord
+    let image: UIImage
+    @State private var pass: PKPass?
+    @State private var busy = false
+    @State private var error: String?
+    @State private var presenting = false
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if PKAddPassesViewController.canAddPasses() {
+                Button { Task { await prepare() } } label: {
+                    HStack(spacing: 8) {
+                        if busy { ProgressView().tint(.black) } else { Image(systemName: "wallet.pass.fill") }
+                        Text("Ajouter à Cartes").fontWeight(.semibold)
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 13)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(.black)
+                }.buttonStyle(.plain).disabled(busy)
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(.orange).multilineTextAlignment(.center) }
+        }
+        .sheet(isPresented: $presenting) {
+            if let pass { AddPassSheet(pass: pass).ignoresSafeArea() }
+        }
+    }
+
+    private func prepare() async {
+        busy = true; error = nil
+        defer { busy = false }
+        guard let code = await Self.readBarcode(image) else {
+            error = "Le code de la carte n’a pas pu être lu exactement : aucune carte n’a été créée."
+            return
+        }
+        guard let token = OllivRailServer.deviceToken else { error = "Serveur NextStop non configuré."; return }
+        guard let data = await OllivRailServer.clubPass([
+            "deviceToken": token, "name": card.name, "number": card.membershipNumber ?? "",
+            "programTitle": card.programTitle, "barcodeMessage": code.message, "barcodeFormat": code.format]) else {
+            error = "Le serveur n’a pas pu créer la carte. Réessaie plus tard."
+            return
+        }
+        guard let made = try? PKPass(data: data) else { error = "La carte reçue n’est pas valide."; return }
+        pass = made; presenting = true
+    }
+
+    /// Exact payload and symbology of the card's barcode, or nil.
+    static func readBarcode(_ image: UIImage) async -> (message: String, format: String)? {
+        guard let cg = image.cgImage else { return nil }
+        return await withCheckedContinuation { continuation in
+            let request = VNDetectBarcodesRequest { request, _ in
+                let found = (request.results as? [VNBarcodeObservation])?.first { $0.payloadStringValue?.isEmpty == false }
+                guard let found, let message = found.payloadStringValue else { continuation.resume(returning: nil); return }
+                let format: String?
+                switch found.symbology {
+                case .qr, .microQR: format = "qr"
+                case .aztec: format = "aztec"
+                case .pdf417, .microPDF417: format = "pdf417"
+                case .code128: format = "code128"
+                default: format = nil
+                }
+                continuation.resume(returning: format.map { (message, $0) })
+            }
+            do { try VNImageRequestHandler(cgImage: cg).perform([request]) } catch { continuation.resume(returning: nil) }
+        }
+    }
+}
+
+private struct AddPassSheet: UIViewControllerRepresentable {
+    let pass: PKPass
+    func makeUIViewController(context: Context) -> UIViewController {
+        PKAddPassesViewController(pass: pass) ?? UIViewController()
+    }
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}
 }
