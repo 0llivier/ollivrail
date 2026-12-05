@@ -382,7 +382,7 @@ extension ISO8601DateFormatter {
 final class OnboardPortal: ObservableObject {
     static let shared = OnboardPortal()
 
-    enum Provider: String { case sncf = "Wi-Fi SNCF", lyria = "TGV Lyria" }
+    enum Provider: String { case sncf = "Wi-Fi SNCF", lyria = "TGV Lyria", nomad = "Wi-Fi TER / Intercités" }
 
     struct NextStop { let name: String; let time: Date?; let remainingKm: Double?; let progress: Double? }
 
@@ -402,8 +402,9 @@ final class OnboardPortal: ObservableObject {
     private var lastNotifiedReason: String?
 
     func poll() async {
-        if await pollSNCF() { provider = .sncf; updatedAt = Date(); notifyReason(); return }
+        if await pollSNCF() { provider = .sncf; updatedAt = Date(); notifyReason(); notifyData(); return }
         if await pollLyria() { provider = .lyria; updatedAt = Date(); return }
+        if await pollNomad() { provider = .nomad; updatedAt = Date(); notifyData(); return }
         if let updatedAt, Date().timeIntervalSince(updatedAt) > 300 { reset() }
     }
 
@@ -498,6 +499,37 @@ final class OnboardPortal: ObservableObject {
         return true
     }
 
+    // MARK: Wi-Fi TER / Intercités (Nomad Digital, même hôte wifi.sncf)
+
+    private func pollNomad() async -> Bool {
+        guard let usage = await Self.json("https://wifi.sncf/api/v1/connection/data-usage"),
+              usage["consumed_data"] != nil, usage["quota"] != nil else { return false }
+        let used = Self.double(usage["consumed_data"]) ?? 0
+        let quota = Self.double(usage["quota"]) ?? 0
+        dataConsumedMB = used; dataTotalMB = quota > 0 ? quota : nil
+        dataReset = nil; delayMinutes = nil; delayReason = nil; nextStop = nil; speedKmh = nil
+        wifiQuality = nil; connectedDevices = nil; vehicleID = nil
+        return true
+    }
+
+    // MARK: Alerte de consommation (80 % puis forfait épuisé)
+
+    private var notifiedDataLevel = 0
+    private func notifyData() {
+        guard let used = dataConsumedMB, let total = dataTotalMB, total > 0 else { return }
+        let ratio = used / total
+        let level = ratio >= 1 ? 2 : (ratio >= 0.8 ? 1 : 0)
+        if level < notifiedDataLevel { notifiedDataLevel = level }   // forfait renouvelé
+        guard level > notifiedDataLevel else { return }
+        notifiedDataLevel = level
+        let content = UNMutableNotificationContent()
+        content.title = level == 2 ? "Forfait Wi-Fi épuisé" : "Forfait Wi-Fi à 80 %"
+        var body = "\(Int(max(0, total - used).rounded())) Mo restants sur \(Int(total.rounded())) Mo."
+        if let reset = dataReset { body += " Renouvelé à \(reset.formatted(.dateTime.hour().minute()))." }
+        content.body = body
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop.wifiData", content: content, trigger: nil))
+    }
+
     // MARK: Notification de la cause du retard
 
     private func notifyReason() {
@@ -557,6 +589,7 @@ private extension String {
 /// Carte « À bord » : retard et motif, prochain arrêt, Wi-Fi et forfait data.
 struct OnboardPortalCard: View {
     @ObservedObject var portal = OnboardPortal.shared
+    @EnvironmentObject var store: RailStore
 
     var body: some View {
         Group {
@@ -600,25 +633,63 @@ struct OnboardPortalCard: View {
                             }.font(.caption)
                         }
                         Spacer()
-                        if let used = portal.dataConsumedMB, let total = portal.dataTotalMB {
-                            Text("Data \(Int(used.rounded())) / \(Int(total.rounded())) Mo").font(.caption).monospacedDigit()
-                        }
                     }
-                    if let used = portal.dataConsumedMB, let total = portal.dataTotalMB, total > 0 {
-                        ProgressView(value: min(1, used / total)).tint(used / total > 0.85 ? .orange : .accentColor)
-                        if let reset = portal.dataReset {
-                            Text("Forfait renouvelé à \(reset.formatted(.dateTime.hour().minute()))").font(.caption2).foregroundStyle(.secondary)
-                        }
+                    if let used = portal.dataConsumedMB {
+                        DataUsageBlock(used: used, total: portal.dataTotalMB, reset: portal.dataReset)
                     }
                 }
                 .padding(14)
                 .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 14))
+            } else if store.isTravelling {
+                Label("Connecte-toi au Wi-Fi du train pour suivre ta consommation, le retard et la vitesse.",
+                      systemImage: "wifi.slash")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 14))
             }
         }
         .task {
             while !Task.isCancelled {
                 await portal.poll()
                 try? await Task.sleep(for: .seconds(portal.provider == nil ? 45 : 20))
+            }
+        }
+    }
+}
+
+
+/// « Ma conso Wi-Fi » : restant en grand, jauge, détail et renouvellement.
+struct DataUsageBlock: View {
+    let used: Double
+    let total: Double?
+    let reset: Date?
+    private func mb(_ v: Double) -> String {
+        v >= 1000 ? String(format: "%.1f Go", v / 1000).replacingOccurrences(of: ".", with: ",") : "\(Int(v.rounded())) Mo"
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider().opacity(0.4)
+            Text("Ma conso Wi-Fi").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            if let total, total > 0 {
+                let ratio = min(1, max(0, used / total))
+                let tint: Color = ratio >= 1 ? .red : (ratio >= 0.8 ? .orange : .green)
+                HStack(alignment: .firstTextBaseline) {
+                    Text(mb(max(0, total - used))).font(.title3.bold()).monospacedDigit()
+                    Text("restants").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(Int((ratio * 100).rounded())) %").font(.subheadline.bold()).monospacedDigit().foregroundStyle(tint)
+                }
+                ProgressView(value: ratio).tint(tint)
+                HStack {
+                    Text("\(mb(used)) utilisés sur \(mb(total))").font(.caption).monospacedDigit()
+                    Spacer()
+                    if let reset {
+                        Text("Renouvelé à \(reset.formatted(.dateTime.hour().minute()))").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                Text("\(mb(used)) utilisés").font(.subheadline.bold()).monospacedDigit()
             }
         }
     }
