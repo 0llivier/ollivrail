@@ -94,9 +94,10 @@ import ActivityKit
                         "departure": ticket.departure, "arrival": ticket.arrival,
                         "coach": ticket.coach, "seat": ticket.seat,
                         "coachPosition": TrainCompositionStore.coachPosition(train: ticket.trainNumber, departure: ticket.departureDate, coach: ticket.coach) ?? "",
-                        "boardingCloseMinutes": BoardingCountdown.closingMinutes(for: ticket) ?? 2]
+                        "boardingCloseMinutes": BoardingCountdown.closingMinutes(for: ticket) ?? 2,
+                        "arrivalAlertMinutes": ArrivalReminder.minutes]
             }
-        let signature = trips.map { "\($0["id"]!)|\($0["departure"]!)|\($0["coachPosition"]!)" }.sorted().joined(separator: ",")
+        let signature = trips.map { "\($0["id"]!)|\($0["departure"]!)|\($0["coachPosition"]!)|\($0["arrivalAlertMinutes"]!)" }.sorted().joined(separator: ",")
         guard signature != lastTripsSignature || Date().timeIntervalSince(lastTripsSync) > 15 * 60 else { return }
         lastTripsSync = Date(); lastTripsSignature = signature
         Task { await call("PUT", "v1/trips", ["deviceToken": deviceToken, "trips": trips]) }

@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreLocation
 import UserNotifications
 import UIKit
 import MessageUI
@@ -264,6 +265,7 @@ struct TicketDetail: View {
                     }
                     TrainCompositionCard(ticket: ticket)
                     TrafficInfoCard(ticket: ticket, stops: schedule?.stops.map(\.name) ?? [])
+                    ArrivalWeatherCard(ticket: ticket)
                     TripExtrasCard(ticket: ticket)
                     Button { trainDetails = true } label: {
                         HStack {
@@ -1584,4 +1586,104 @@ struct MessageComposer: UIViewControllerRepresentable {
         return c
     }
     func updateUIViewController(_ controller: MFMessageComposeViewController, context: Context) {}
+}
+
+
+// MARK: - Météo à l'arrivée (Open-Meteo, sans clé)
+
+/// Weather expected at the destination at the arrival time, up to 7 days ahead.
+struct ArrivalWeatherCard: View {
+    let ticket: Ticket
+    @State private var forecast: (temp: Int, rain: Int?, code: Int)?
+    private var relevant: Bool {
+        let now = Date().timeIntervalSince1970
+        return ticket.arrival > now && ticket.arrival < now + 7 * 86_400
+    }
+    var body: some View {
+        Group {
+            if relevant, let f = forecast {
+                HStack(spacing: 14) {
+                    Image(systemName: Self.symbol(f.code)).symbolRenderingMode(.multicolor).font(.system(size: 30))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Météo à l’arrivée").font(.caption).foregroundStyle(.secondary)
+                        Text("\(f.temp)° · \(Self.label(f.code))").font(.subheadline.weight(.semibold))
+                        if let rain = f.rain, rain >= 20 {
+                            Text("Risque de pluie \(rain) % — pensez au parapluie.").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(16)
+                .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 18))
+            }
+        }
+        .task {
+            guard relevant, forecast == nil else { return }
+            forecast = await Self.load(ticket)
+        }
+    }
+
+    private static var cache: [String: (temp: Int, rain: Int?, code: Int)] = [:]
+    private static func load(_ ticket: Ticket) async -> (temp: Int, rain: Int?, code: Int)? {
+        let paris = TimeZone(identifier: "Europe/Paris")!
+        let f = DateFormatter(); f.timeZone = paris; f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        let day = f.string(from: ticket.arrivalDate)
+        let key = ticket.destination + "|" + day + "|" + String(Int(ticket.arrival / 3600))
+        if let hit = cache[key] { return hit }
+        var found: CLLocationCoordinate2D?
+        for query in ["Gare " + ticket.destination + ", France", ticket.destination] {
+            if let c = try? await CLGeocoder().geocodeAddressString(query).first?.location?.coordinate { found = c; break }
+        }
+        guard let place = found else { return nil }
+        var c = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
+        c.queryItems = [.init(name: "latitude", value: String(place.latitude)), .init(name: "longitude", value: String(place.longitude)),
+                        .init(name: "hourly", value: "temperature_2m,precipitation_probability,weather_code"),
+                        .init(name: "timezone", value: "Europe/Paris"), .init(name: "start_date", value: day), .init(name: "end_date", value: day)]
+        struct Response: Decodable {
+            struct Hourly: Decodable {
+                let time: [String]; let temperature_2m: [Double?]; let precipitation_probability: [Int?]?; let weather_code: [Int?]
+            }
+            let hourly: Hourly
+        }
+        guard let url = c.url, let (data, _) = try? await URLSession.shared.data(from: url),
+              let r = try? JSONDecoder().decode(Response.self, from: data) else { return nil }
+        f.dateFormat = "yyyy-MM-dd'T'HH:00"
+        let target = f.string(from: ticket.arrivalDate.addingTimeInterval(30 * 60))
+        guard let i = r.hourly.time.firstIndex(of: target) ?? r.hourly.time.indices.last,
+              let t = r.hourly.temperature_2m[i], let code = r.hourly.weather_code[i] else { return nil }
+        let result = (temp: Int(t.rounded()), rain: r.hourly.precipitation_probability?[i] ?? nil, code: code)
+        cache[key] = result
+        return result
+    }
+    static func symbol(_ code: Int) -> String {
+        switch code {
+        case 0: return "sun.max.fill"
+        case 1, 2: return "cloud.sun.fill"
+        case 3: return "cloud.fill"
+        case 45, 48: return "cloud.fog.fill"
+        case 51...57: return "cloud.drizzle.fill"
+        case 61...67, 80...82: return "cloud.rain.fill"
+        case 71...77, 85, 86: return "cloud.snow.fill"
+        case 95...99: return "cloud.bolt.rain.fill"
+        default: return "cloud.fill"
+        }
+    }
+    static func label(_ code: Int) -> String {
+        switch code {
+        case 0: return "Ensoleillé"
+        case 1: return "Plutôt ensoleillé"
+        case 2: return "Partiellement nuageux"
+        case 3: return "Couvert"
+        case 45, 48: return "Brouillard"
+        case 51...57: return "Bruine"
+        case 61, 80: return "Pluie faible"
+        case 63, 81: return "Pluie"
+        case 65, 82: return "Forte pluie"
+        case 66, 67: return "Pluie verglaçante"
+        case 71...77, 85, 86: return "Neige"
+        case 95...99: return "Orage"
+        default: return "Nuageux"
+        }
+    }
 }

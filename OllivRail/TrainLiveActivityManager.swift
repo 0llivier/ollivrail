@@ -44,6 +44,11 @@ import UserNotifications
             task.expirationHandler = { work.cancel() }
         }
         UNUserNotificationCenter.current().delegate = TripAlerts.presenter
+        // « Afficher mon billet » straight from a trip notification.
+        let show = UNNotificationAction(identifier: "SHOW_TICKET", title: "Afficher mon billet", options: [.foreground], icon: UNNotificationActionIcon(systemImageName: "qrcode"))
+        UNUserNotificationCenter.current().setNotificationCategories([
+            UNNotificationCategory(identifier: "NEXTSTOP_TRIP", actions: [show], intentIdentifiers: [], options: [])
+        ])
     }
     static func scheduleBackgroundRefresh() {
         let now = Date().timeIntervalSince1970
@@ -265,6 +270,10 @@ import UserNotifications
         /// Tapping a trip notification opens the trip (OnWay) or its ticket.
         func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
             let info = response.notification.request.content.userInfo
+            if response.actionIdentifier == "SHOW_TICKET", let url = URL(string: "ollivrail://ticket") {
+                await MainActor.run { RailStore.current?.handleDeepLink(url) }
+                return
+            }
             let id = (info["ticketID"] as? String) ?? (response.notification.request.content.threadIdentifier.hasPrefix("trip-")
                 ? String(response.notification.request.content.threadIdentifier.dropFirst(5)) : nil)
             guard let id, !id.isEmpty, let url = URL(string: "ollivrail://trip/" + id) else { return }
@@ -332,19 +341,20 @@ import UserNotifications
             let content = UNMutableNotificationContent()
             content.interruptionLevel = .timeSensitive
             content.title = message.0; content.body = message.1; content.sound = .default
-            content.threadIdentifier = "trip-" + ticket.id; content.userInfo = ["ticketID": ticket.id]
+            content.categoryIdentifier = "NEXTSTOP_TRIP"; content.threadIdentifier = "trip-" + ticket.id; content.userInfo = ["ticketID": ticket.id]
             try? await center.add(UNNotificationRequest(identifier: "trip-\(ticket.id)-\(Date().timeIntervalSince1970)-\(i)", content: content, trigger: nil))
         }
-        // 5 minutes before the real arrival, rescheduled at every update.
+        // Some minutes before the real arrival (5 by default), rescheduled at every update.
         let arrivalID = "trip-arrival-" + ticket.id
         center.removePendingNotificationRequests(withIdentifiers: [arrivalID])
-        let fire = arrival.addingTimeInterval(-5 * 60).timeIntervalSinceNow
+        let lead = ArrivalReminder.minutes
+        let fire = arrival.addingTimeInterval(-Double(lead) * 60).timeIntervalSinceNow
         if !state.cancelled, fire > 5 {
             let content = UNMutableNotificationContent()
             content.interruptionLevel = .timeSensitive
-            content.title = "🚆 Arrivée dans 5 minutes"
+            content.title = "🚆 Arrivée dans \(lead) minutes"
             content.body = "\(label) arrive à \(ticket.destination) à \(hhmm(arrival)). Prépare tes affaires."
-            content.sound = .default; content.threadIdentifier = "trip-" + ticket.id; content.userInfo = ["ticketID": ticket.id]
+            content.sound = .default; content.categoryIdentifier = "NEXTSTOP_TRIP"; content.threadIdentifier = "trip-" + ticket.id; content.userInfo = ["ticketID": ticket.id]
             try? await center.add(UNNotificationRequest(identifier: arrivalID, content: content,
                                                          trigger: UNTimeIntervalNotificationTrigger(timeInterval: fire, repeats: false)))
         }
@@ -436,6 +446,7 @@ import UserNotifications
         content.body = "Train \(next.trainNumber) à \(hhmm(live.realDeparture)) depuis \(next.origin) : environ \(Int((travel / 60).rounded())) min pour y aller.\(voie)"
         content.sound = .default
         content.interruptionLevel = .timeSensitive
+        content.categoryIdentifier = "NEXTSTOP_TRIP"
         content.threadIdentifier = "trip-" + next.id
         content.userInfo = ["ticketID": next.id]
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: leaveAt.timeIntervalSince(now), repeats: false)
@@ -640,5 +651,14 @@ enum DelayHistory {
         let past = all().filter { $0.train == train && !$0.cancelled && $0.plannedArrival < Date().timeIntervalSince1970 }
         guard past.count >= 2 else { return nil }
         return (Int((Double(past.reduce(0) { $0 + $1.arrivalDelay }) / Double(past.count)).rounded()), past.count)
+    }
+}
+
+
+enum ArrivalReminder {
+    /// Minutes before arrival for the « Arrivée dans … » reminder (5, 10 or 15).
+    static var minutes: Int {
+        let m = UserDefaults.standard.integer(forKey: "nextstop.arrivalAlertMinutes")
+        return [5, 10, 15].contains(m) ? m : 5
     }
 }
