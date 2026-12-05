@@ -132,6 +132,7 @@ import UserNotifications
             departure: ticket.departureDate, arrival: Date(timeIntervalSince1970: ticket.arrival),
             delayMinutes: 0, nextStop: nil, nextStopTime: nil, status: nil, cancelled: false)
         await enrich(&state, ticket: ticket, now: now)
+        await mergeOnboard(&state, ticket: ticket, now: now)
         await TripAlerts.process(ticket: ticket, state: state, label: label(for: ticket))
         DelayHistory.record(ticket: ticket, state: state, now: now)
         await WakeAlarm.follow(ticket: ticket, state: state)
@@ -172,6 +173,22 @@ import UserNotifications
         if let started = try? Activity.request(attributes: attributes, content: content,
                                                pushType: OllivRailServer.isConfigured ? .token : nil) {
             OllivRailServer.observe(started)
+        }
+    }
+
+    /// On board, the train's own Wi-Fi portal is the most precise source:
+    /// next stop, its real time, current delay and speed.
+    private static func mergeOnboard(_ state: inout TrainActivityAttributes.ContentState, ticket: Ticket, now: Date) async {
+        let arrival = state.arrival.addingTimeInterval(Double(state.delayMinutes) * 60)
+        guard now >= state.realDeparture.addingTimeInterval(-5 * 60), now < arrival else { return }
+        let portal = OnboardPortal.shared
+        await portal.poll()
+        guard portal.provider != nil, let updated = portal.updatedAt, now.timeIntervalSince(updated) < 180 else { return }
+        state.speedKmh = portal.speedKmh
+        if let delay = portal.delayMinutes, delay >= 0 { state.delayMinutes = delay }
+        if let next = portal.nextStop {
+            state.nextStop = next.name
+            if let time = next.time { state.nextStopTime = time }
         }
     }
 

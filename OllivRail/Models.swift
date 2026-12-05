@@ -60,6 +60,8 @@ struct TrainStop: Codable {
     /// Ticket to open once the Billets tab is shown, and whether to show its code full screen.
     @Published var requestedTicketID: String?
     @Published var requestedTicketScan = false
+    /// Grand Voyageur Le Club card asked from the Live Activity.
+    @Published var requestedLoyaltyCard = false
 
     /// Trip under way, otherwise the next departure within 3 hours.
     var currentTrip: Ticket? {
@@ -78,6 +80,7 @@ struct TrainStop: Codable {
     func handleDeepLink(_ url: URL) {
         guard url.scheme == "ollivrail" else { return }
         if url.host == "onway" { requestedTab = "onway"; return }
+        if url.host == "card" { requestedLoyaltyCard = true; requestedTab = "tickets"; return }
         if url.host == "ticket" {
             // Next ticket, opened straight in full-screen code for the gates.
             let now = Date().timeIntervalSince1970

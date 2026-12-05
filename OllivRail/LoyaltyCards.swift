@@ -121,6 +121,8 @@ enum LoyaltyCardFiles {
 @MainActor final class LoyaltyCardStore: ObservableObject {
     @Published private(set) var card: StoredLoyaltyCard?
     @Published private(set) var errorMessage: String?
+    /// Set to open the card's code full screen as soon as it is loaded.
+    @Published var requestOpen = false
     private let directory: URL
 
     init(directory: URL = LoyaltyCardFiles.defaultDirectory) { self.directory = directory }
@@ -176,11 +178,20 @@ struct LoyaltyCardsView: View {
                 }.frame(maxWidth: .infinity).padding(.vertical, 36)
             }
         }.frame(maxWidth: .infinity)
+            .onAppear(perform: openIfRequested)
+            .onChange(of: store.requestOpen) { _, _ in openIfRequested() }
+            .onChange(of: store.card != nil) { _, _ in openIfRequested() }
             .sheet(item: $expandedCard) { card in
                 if let image = UIImage(data: card.barcodeData) {
                     LoyaltyCardCodeView(card: card.record, image: image, artworkData: card.artworkData)
                 }
             }
+    }
+
+    private func openIfRequested() {
+        guard store.requestOpen, let card = store.card else { return }
+        store.requestOpen = false
+        expandedCard = card
     }
 
     private func carrierMark(_ asset: String, width: CGFloat, height: CGFloat) -> some View {

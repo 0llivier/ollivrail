@@ -14,6 +14,13 @@ struct TicketsView: View {
     @State private var syncMessage: String?
     @State private var importTickets = false
     @State private var openScan = false
+    /// « Carte » button of the Live Activity: Cartes tab, code shown full screen.
+    private func openLoyaltyIfRequested() {
+        guard store.requestedLoyaltyCard else { return }
+        store.requestedLoyaltyCard = false
+        category = 2
+        loyaltyCards.requestOpen = true
+    }
     private var tickets: [Ticket] {
         let now = Date().timeIntervalSince1970
         let filtered = store.tickets.filter { ticket in
@@ -84,6 +91,8 @@ struct TicketsView: View {
                 }
             }
             .task(id: category) { if category == 2 { loyaltyCards.reload() } }
+            .onAppear { openLoyaltyIfRequested() }
+            .onChange(of: store.requestedLoyaltyCard) { _, _ in openLoyaltyIfRequested() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active && category == 2 { loyaltyCards.reload() }
             }
