@@ -125,6 +125,7 @@ import UserNotifications
             delayMinutes: 0, nextStop: nil, nextStopTime: nil, status: nil, cancelled: false)
         await enrich(&state, ticket: ticket, now: now)
         await TripAlerts.process(ticket: ticket, state: state, label: label(for: ticket))
+        DelayHistory.record(ticket: ticket, state: state, now: now)
         // Re-render exactly when the display must change: 5 min before boarding
         // closes, at closing, at departure, then at arrival.
         let closing = state.realDeparture.addingTimeInterval(-Double(BoardingCountdown.closingMinutes(for: ticket) ?? 2) * 60)
@@ -137,7 +138,16 @@ import UserNotifications
             OllivRailServer.observe(activity)
             if now > arrivalDate.addingTimeInterval(5 * 60) {
                 await activity.end(content, dismissalPolicy: .after(arrivalDate.addingTimeInterval(15 * 60)))
+            } else if let voie = state.platform, voie != shownPlatforms[ticket.id], now < state.realDeparture {
+                // Platform just announced (or changed): the Dynamic Island expands with a sound.
+                let changed = shownPlatforms[ticket.id] != nil
+                shownPlatforms[ticket.id] = voie
+                let alert = AlertConfiguration(title: LocalizedStringResource(stringLiteral: (changed ? "Changement de voie · " : "Voie ") + voie),
+                                               body: LocalizedStringResource(stringLiteral: label(for: ticket) + " · départ " + hhmm(state.realDeparture)),
+                                               sound: .default)
+                await activity.update(content, alertConfiguration: alert)
             } else {
+                if let voie = state.platform { shownPlatforms[ticket.id] = voie }
                 await activity.update(content)
             }
             return
@@ -154,6 +164,13 @@ import UserNotifications
                                                pushType: OllivRailServer.isConfigured ? .token : nil) {
             OllivRailServer.observe(started)
         }
+    }
+
+    private static var shownPlatforms: [String: String] = [:]
+    private static func hhmm(_ date: Date) -> String {
+        let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR")
+        f.timeZone = TimeZone(identifier: "Europe/Paris"); f.dateFormat = "HH:mm"
+        return f.string(from: date)
     }
 
     private static func label(for ticket: Ticket) -> String {
@@ -575,5 +592,53 @@ struct NextStopShortcuts: AppShortcutsProvider {
                               "Prochain train \(.applicationName)",
                               "Quel est mon prochain train sur \(.applicationName)"],
                     shortTitle: "Prochain train", systemImageName: "tram.fill")
+    }
+}
+
+
+// MARK: - Historique des retards
+
+/// Real delay of each train taken (departure and arrival), kept on this iPhone,
+/// for the statistics and « en moyenne, ce train arrive avec … de retard ».
+enum DelayHistory {
+    struct Entry: Codable, Hashable {
+        var train: String
+        var date: String
+        var origin: String
+        var destination: String
+        var departureDelay: Int
+        var arrivalDelay: Int
+        var cancelled: Bool
+        var plannedArrival: Double
+    }
+    private static let key = "nextstop.delayHistory"
+    static func all() -> [Entry] {
+        let dict = (UserDefaults.standard.data(forKey: key)).flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:]
+        return Array(dict.values)
+    }
+    static func record(ticket: Ticket, state: TrainActivityAttributes.ContentState, now: Date) {
+        var dict = (UserDefaults.standard.data(forKey: key)).flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:]
+        let date = railServiceDate(ticket.departureDate)
+        let id = ticket.trainNumber + "|" + date
+        var entry = dict[id] ?? Entry(train: ticket.trainNumber, date: date, origin: ticket.origin, destination: ticket.destination,
+                                      departureDelay: 0, arrivalDelay: 0, cancelled: false, plannedArrival: ticket.arrival)
+        // Only what was seen once the train ran: the last value before arrival wins.
+        if now.timeIntervalSince1970 >= ticket.departure - 30 * 60 {
+            entry.departureDelay = state.departureDelayMinutes
+            if now.timeIntervalSince1970 <= ticket.arrival + Double(state.delayMinutes) * 60 + 20 * 60 { entry.arrivalDelay = state.delayMinutes }
+            entry.cancelled = state.cancelled
+            dict[id] = entry
+        }
+        if dict.count > 400 { dict = Dictionary(uniqueKeysWithValues: dict.sorted { $0.value.plannedArrival > $1.value.plannedArrival }.prefix(350).map { ($0.key, $0.value) }) }
+        if let data = try? JSONEncoder().encode(dict) { UserDefaults.standard.set(data, forKey: key) }
+    }
+    static func entry(for ticket: Ticket) -> Entry? {
+        all().first { $0.train == ticket.trainNumber && $0.date == railServiceDate(ticket.departureDate) }
+    }
+    /// Average arrival delay of a train number over past trips (at least 2).
+    static func average(train: String) -> (minutes: Int, count: Int)? {
+        let past = all().filter { $0.train == train && !$0.cancelled && $0.plannedArrival < Date().timeIntervalSince1970 }
+        guard past.count >= 2 else { return nil }
+        return (Int((Double(past.reduce(0) { $0 + $1.arrivalDelay }) / Double(past.count)).rounded()), past.count)
     }
 }

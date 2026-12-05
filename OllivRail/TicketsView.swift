@@ -1,6 +1,7 @@
 import SwiftUI
 import UserNotifications
 import UIKit
+import MessageUI
 
 struct TicketsView: View {
     @EnvironmentObject var store: RailStore
@@ -1372,6 +1373,40 @@ struct TripExtrasCard: View {
     @State private var shareError = false
     @State private var stationPage: URL?
     private struct ShareItem: Identifiable { let id = UUID(); let text: String }
+    @State private var messageItem: ShareItem?
+    @State private var preparingMessage = false
+    @State private var copied = false
+
+    private var dayText: String {
+        let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR"); f.timeZone = TimeZone(identifier: "Europe/Paris")
+        f.dateFormat = "d MMMM yyyy"; return f.string(from: ticket.departureDate)
+    }
+    private var isG30Train: Bool { ticket.trainLabel.range(of: "inoui|intercit", options: [.regularExpression, .caseInsensitive]) != nil }
+    /// Arrival delay of 30 min or more, once the train has arrived.
+    private var g30Delay: Int? {
+        guard let entry = DelayHistory.entry(for: ticket), !entry.cancelled, entry.arrivalDelay >= 30,
+              Date().timeIntervalSince1970 > ticket.arrival + Double(entry.arrivalDelay) * 60 else { return nil }
+        return entry.arrivalDelay
+    }
+    private var arrivalMessageWindow: Bool {
+        let now = Date().timeIntervalSince1970
+        return now > ticket.departure - 2 * 3600 && now < ticket.arrival + 30 * 60
+    }
+    /// « J'arrive à … » with the live arrival time and platform, plus the tracking link.
+    private func prepareArrivalMessage() async {
+        preparingMessage = true
+        defer { preparingMessage = false }
+        let live = await TrainLiveActivityManager.liveState(for: ticket)
+        let arrival = Date(timeIntervalSince1970: ticket.arrival).addingTimeInterval(Double(live.delayMinutes) * 60)
+        let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR"); f.timeZone = TimeZone(identifier: "Europe/Paris"); f.dateFormat = "HH'h'mm"
+        var text = "J’arrive à \(ticket.destination) à \(f.string(from: arrival))"
+        if let voie = live.arrivalPlatform { text += ", voie \(voie)" }
+        if live.delayMinutes > 0 { text += " (\(live.delayMinutes) min de retard)" }
+        text += "."
+        if !ticket.coach.isEmpty { text += " Je suis en voiture \(ticket.coach)." }
+        if let link = await OllivRailServer.shareLink(tripID: ticket.id) { text += " Suivi en direct : " + link.absoluteString }
+        messageItem = ShareItem(text: text)
+    }
 
     private var position: String? {
         TrainCompositionStore.coachPosition(train: ticket.trainNumber, departure: ticket.departureDate, coach: ticket.coach)
@@ -1401,12 +1436,45 @@ struct TripExtrasCard: View {
                     row("Partager mon trajet en direct", "location.fill.viewfinder", busy: sharing)
                 }.buttonStyle(.plain).disabled(sharing)
             }
+            if let delay = g30Delay {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Retard de \(delay) min à l’arrivée", systemImage: "eurosign.circle.fill")
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
+                    Text(isG30Train ? "Ce retard ouvre droit à la Garantie G30 : demandez-la dans SNCF Connect, rubrique Mes voyages."
+                                    : "Vérifiez si ce retard ouvre droit à une compensation dans SNCF Connect, rubrique Mes voyages.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Button {
+                            UIPasteboard.general.string = "Train \(ticket.trainNumber) du \(dayText) · \(ticket.origin) → \(ticket.destination) · retard constaté à l’arrivée : \(delay) min"
+                            copied = true
+                        } label: { Label(copied ? "Copié" : "Copier les infos", systemImage: copied ? "checkmark" : "doc.on.doc") }
+                            .buttonStyle(.bordered)
+                        Button { stationPage = URL(string: "https://www.sncf-connect.com/app/trips") } label: {
+                            Label("Faire la demande", systemImage: "arrow.up.right")
+                        }.buttonStyle(.borderedProminent).tint(.orange)
+                    }.font(.caption.weight(.semibold))
+                }
+                .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 18))
+            }
+            if arrivalMessageWindow {
+                Button { Task { await prepareArrivalMessage() } } label: {
+                    row("Prévenir de mon arrivée", "message.fill", busy: preparingMessage)
+                }.buttonStyle(.plain).disabled(preparingMessage)
+            }
             Button {
                 let station = Station(id: "", name: ticket.destination, latitude: 0, longitude: 0)
                 stationPage = garesEtConnexionsURL(for: station).deletingLastPathComponent()
             } label: {
                 row("Gare d’arrivée : services et plan", "map", busy: false)
             }.buttonStyle(.plain)
+            if let average = DelayHistory.average(train: ticket.trainNumber) {
+                Label(average.minutes <= 1 ? "Ce train est en général à l’heure (\(average.count) trajets)."
+                                           : "En moyenne, ce train arrive avec \(average.minutes) min de retard (\(average.count) trajets).",
+                      systemImage: "clock.arrow.circlepath")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6)
+            }
             if let positionHint {
                 Label(positionHint, systemImage: "figure.walk")
                     .font(.caption).foregroundStyle(.secondary)
@@ -1414,6 +1482,10 @@ struct TripExtrasCard: View {
             }
         }
         .sheet(item: $shareItem) { item in ShareSheet(items: [item.text]).ignoresSafeArea() }
+        .sheet(item: $messageItem) { item in
+            if MFMessageComposeViewController.canSendText() { MessageComposer(body: item.text).ignoresSafeArea() }
+            else { ShareSheet(items: [item.text]).ignoresSafeArea() }
+        }
         .sheet(item: Binding(get: { stationPage.map { IdentifiedURL(url: $0) } }, set: { stationPage = $0?.url })) {
             SafariSheet(url: $0.url).ignoresSafeArea()
         }
@@ -1494,4 +1566,22 @@ struct TrafficInfoCard: View {
             items = await SNCFTrafficInfo.items(for: [ticket.origin, ticket.destination] + stops)
         }
     }
+}
+
+
+struct MessageComposer: UIViewControllerRepresentable {
+    let body: String
+    final class Coordinator: NSObject, MFMessageComposeViewControllerDelegate {
+        func messageComposeViewController(_ controller: MFMessageComposeViewController, didFinishWith result: MessageComposeResult) {
+            controller.dismiss(animated: true)
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIViewController(context: Context) -> MFMessageComposeViewController {
+        let c = MFMessageComposeViewController()
+        c.body = body
+        c.messageComposeDelegate = context.coordinator
+        return c
+    }
+    func updateUIViewController(_ controller: MFMessageComposeViewController, context: Context) {}
 }

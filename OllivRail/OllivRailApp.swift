@@ -106,9 +106,11 @@ struct MainView: View {
             if phase == .active {
                 store.accountSync.refreshConnectedAccounts()
                 TrainLiveActivityManager.refresh(with: store.tickets)
+                openOnBoardIfTravelling()
             }
         }
         .onOpenURL { store.handleDeepLink($0) }
+        .onAppear { openOnBoardIfTravelling() }
         .onChange(of: store.requestedTab) { _, name in
             guard let name else { return }
             if name == "tickets" { tab = .tickets } else if name == "onway" { tab = .onway }
@@ -117,6 +119,16 @@ struct MainView: View {
         .alert("Données indisponibles", isPresented: Binding(get: { !store.errors.isEmpty }, set: { if !$0 { store.errors = [] } })) {
             Button("Fermer") { store.errors = [] }
         } message: { Text(store.errors.joined(separator: "\n")) }
+    }
+}
+
+extension MainView {
+    /// On board, NextStop opens on the live trip (speed, next stop) instead of
+    /// the home screen. Can be turned off in the account screen.
+    func openOnBoardIfTravelling() {
+        let enabled = UserDefaults.standard.object(forKey: "nextstop.autoOnboard") as? Bool ?? true
+        guard enabled, store.isTravelling, store.requestedTicketID == nil else { return }
+        tab = .onway
     }
 }
 
@@ -149,6 +161,7 @@ struct AccountView: View {
     @StateObject private var profile = OwnerProfile()
     @State private var calendarOn = CalendarSync.enabled
     @AppStorage("nextstop.leaveReminder") private var leaveReminder = true
+    @AppStorage("nextstop.autoOnboard") private var autoOnboard = true
     var body: some View {
         NavigationStack {
             List {
@@ -192,6 +205,7 @@ struct AccountView: View {
                     Toggle(isOn: Binding(get: { calendarOn }, set: { on in
                         Task { calendarOn = await CalendarSync.setEnabled(on) }
                     })) { Label("Ajouter mes trajets au Calendrier", systemImage: "calendar.badge.plus") }
+                    Toggle(isOn: $autoOnboard) { Label("Ouvrir le suivi du trajet à bord", systemImage: "tram.fill") }
                     Toggle(isOn: $leaveReminder) { Label("Me prévenir quand partir à la gare", systemImage: "figure.walk.departure") }
                         .onChange(of: leaveReminder) { _, on in if on { LeaveReminder.requestPermission() } }
                 } footer: {
@@ -478,6 +492,7 @@ struct TravelStatsView: View {
                 Text("Aucun trajet passé pour " + String(year) + ".").foregroundStyle(.secondary)
             } else {
                 chartSection
+                punctualitySection
                 rankingSection(title: "Destinations favorites", rows: destinationRows)
                 rankingSection(title: "Trains les plus pris", rows: trainRows)
             }
@@ -514,6 +529,31 @@ struct TravelStatsView: View {
             .frame(height: 170).padding(.vertical, 6)
         }
     }
+    /// Delays seen on this iPhone for the trains of the year.
+    @ViewBuilder private var punctualitySection: some View {
+        let seen = DelayHistory.all().filter { $0.date.hasPrefix(String(year)) && $0.plannedArrival < Date().timeIntervalSince1970 }
+        if !seen.isEmpty {
+            let ran = seen.filter { !$0.cancelled }
+            let onTime = ran.filter { $0.arrivalDelay < 5 }.count
+            let average = ran.isEmpty ? 0 : Double(ran.reduce(0) { $0 + $1.arrivalDelay }) / Double(ran.count)
+            let total = ran.reduce(0) { $0 + $1.arrivalDelay }
+            let worst = ran.max { $0.arrivalDelay < $1.arrivalDelay }
+            Section("Ponctualité") {
+                HStack(spacing: 10) {
+                    tile(ran.isEmpty ? "–" : "\(Int((Double(onTime) / Double(ran.count) * 100).rounded())) %", "à l’heure")
+                    tile(String(format: "%.0f min", average), "retard moyen")
+                    tile("\(total / 60) h \(total % 60)", "perdus")
+                }.listRowBackground(Color.clear).listRowInsets(EdgeInsets())
+                if let worst, worst.arrivalDelay > 0 {
+                    HStack { Text("Pire retard : train \(worst.train)").lineLimit(1); Spacer(); Text("+\(worst.arrivalDelay) min").monospacedDigit().foregroundStyle(.orange) }
+                }
+                if seen.contains(where: { $0.cancelled }) {
+                    row("Trains supprimés", seen.filter { $0.cancelled }.count)
+                }
+            }
+        }
+    }
+
     private struct RankRow: Identifiable { let id: String; let title: String; let count: Int }
     private var destinationRows: [RankRow] {
         top({ $0.destination }).map { RankRow(id: $0.0, title: $0.0, count: $0.1) }
