@@ -171,6 +171,7 @@ struct AccountView: View {
     @StateObject private var profile = OwnerProfile()
     @State private var calendarOn = CalendarSync.enabled
     @AppStorage("nextstop.leaveReminder") private var leaveReminder = true
+    @AppStorage("nextstop.stopAlerts") private var stopAlerts = true
     @AppStorage("nextstop.autoOnboard") private var autoOnboard = true
     @AppStorage("nextstop.arrivalAlertMinutes") private var arrivalMinutes = 5
     @AppStorage("nextstop.bookingReminder") private var bookingReminder = true
@@ -222,6 +223,7 @@ struct AccountView: View {
                         Text("5 min").tag(5); Text("10 min").tag(10); Text("15 min").tag(15)
                     } label: { Label("Rappel avant l’arrivée", systemImage: "bell.badge") }
                     .onChange(of: arrivalMinutes) { _, _ in OllivRailServer.syncTrips(TrainLiveActivityManager.lastTickets) }
+                    Toggle(isOn: $stopAlerts) { Label("Alerte 5 min avant chaque arrêt", systemImage: "bell.badge") }
                     Toggle(isOn: $leaveReminder) { Label("Me prévenir quand partir à la gare", systemImage: "figure.walk.departure") }
                     Toggle(isOn: $bookingReminder) { Label("Me rappeler de réserver mes trajets habituels", systemImage: "ticket") }
                         .onChange(of: leaveReminder) { _, on in if on { LeaveReminder.requestPermission() } }

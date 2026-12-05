@@ -145,6 +145,7 @@ import UserNotifications
         let stale = transitions.filter { $0 > now }.min() ?? now.addingTimeInterval(15 * 60)
         let content = ActivityContent(state: state, staleDate: stale)
 
+        scheduleStopNotification(state, ticket: ticket, now: now)
         if let activity = Activity<TrainActivityAttributes>.activities.first(where: { $0.attributes.ticketID == ticket.id }) {
             OllivRailServer.observe(activity)
             if now > arrivalDate.addingTimeInterval(5 * 60) {
@@ -156,6 +157,9 @@ import UserNotifications
                 let alert = AlertConfiguration(title: LocalizedStringResource(stringLiteral: (changed ? "Changement de voie · " : "Voie ") + voie),
                                                body: LocalizedStringResource(stringLiteral: label(for: ticket) + " · départ " + hhmm(state.realDeparture)),
                                                sound: .default)
+                await activity.update(content, alertConfiguration: alert)
+            } else if let alert = stopAlert(state, ticket: ticket, now: now) {
+                // 5 min before an intermediate stop: the Dynamic Island expands.
                 await activity.update(content, alertConfiguration: alert)
             } else {
                 if let voie = state.platform { shownPlatforms[ticket.id] = voie }
@@ -191,6 +195,49 @@ import UserNotifications
             state.nextStop = next.name
             if let time = next.time { state.nextStopTime = time }
         }
+    }
+
+    // MARK: Prochain arrêt dans 5 min (Dynamic Island + notification)
+
+    private static var alertedStops: Set<String> = []
+    static var stopAlertsEnabled: Bool { UserDefaults.standard.object(forKey: "nextstop.stopAlerts") as? Bool ?? true }
+
+    /// Intermediate stop only: the destination has its own arrival reminder.
+    private static func upcomingStop(_ state: TrainActivityAttributes.ContentState, ticket: Ticket, now: Date) -> (id: String, name: String, time: Date)? {
+        guard stopAlertsEnabled, now >= state.realDeparture.addingTimeInterval(-60),
+              let name = state.nextStop, let time = state.nextStopTime, time > now else { return nil }
+        let key = name.searchKey, destination = ticket.destination.searchKey
+        if key.contains(destination) || destination.contains(key) { return nil }
+        return (ticket.id + "|" + key, name, time)
+    }
+    private static func stopBody(_ name: String, _ time: Date, _ state: TrainActivityAttributes.ContentState) -> String {
+        name + " à " + hhmm(time) + (state.nextStopPlatform.map { " · voie " + $0 } ?? "")
+    }
+    /// Notification 5 min before the stop, re-planned each update with the latest delay.
+    private static func scheduleStopNotification(_ state: TrainActivityAttributes.ContentState, ticket: Ticket, now: Date) {
+        guard let stop = upcomingStop(state, ticket: ticket, now: now) else { return }
+        let identifier = "nextstop.stop." + stop.id
+        let fire = stop.time.addingTimeInterval(-5 * 60)
+        let content = UNMutableNotificationContent()
+        content.title = "Prochain arrêt dans 5 min"
+        content.body = stopBody(stop.name, stop.time, state)
+        content.sound = .default
+        content.interruptionLevel = .timeSensitive
+        content.categoryIdentifier = "NEXTSTOP_TRIP"
+        content.userInfo = ["ticketID": ticket.id]
+        if fire > now.addingTimeInterval(5) {
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: fire.timeIntervalSince(now), repeats: false)
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
+        }
+    }
+    private static func stopAlert(_ state: TrainActivityAttributes.ContentState, ticket: Ticket, now: Date) -> AlertConfiguration? {
+        guard let stop = upcomingStop(state, ticket: ticket, now: now),
+              stop.time.timeIntervalSince(now) <= 5 * 60, !alertedStops.contains(stop.id) else { return nil }
+        alertedStops.insert(stop.id)
+        let minutes = max(1, Int((stop.time.timeIntervalSince(now) / 60).rounded(.up)))
+        return AlertConfiguration(title: LocalizedStringResource(stringLiteral: "Prochain arrêt dans \(minutes) min"),
+                                  body: LocalizedStringResource(stringLiteral: stopBody(stop.name, stop.time, state)),
+                                  sound: .default)
     }
 
     private static var schedules: [String: TrainSchedule] = [:]
