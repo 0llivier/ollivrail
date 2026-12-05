@@ -1,5 +1,6 @@
 import SwiftUI
 import Network
+import Charts
 
 enum RailTheme {
     static let background = Color.black
@@ -146,6 +147,8 @@ struct AccountView: View {
     @State private var ticketManager = false
     @State private var selectedAccount: TicketAccountProvider?
     @StateObject private var profile = OwnerProfile()
+    @State private var calendarOn = CalendarSync.enabled
+    @AppStorage("nextstop.leaveReminder") private var leaveReminder = true
     var body: some View {
         NavigationStack {
             List {
@@ -181,6 +184,18 @@ struct AccountView: View {
                     Button { ticketManager = true } label: {
                         Label("Importer ou exporter des billets", systemImage: "square.and.arrow.down").font(.subheadline)
                     }
+                }
+                Section {
+                    NavigationLink { TravelStatsView() } label: {
+                        Label("Mes statistiques de voyage", systemImage: "chart.bar.xaxis")
+                    }
+                    Toggle(isOn: Binding(get: { calendarOn }, set: { on in
+                        Task { calendarOn = await CalendarSync.setEnabled(on) }
+                    })) { Label("Ajouter mes trajets au Calendrier", systemImage: "calendar.badge.plus") }
+                    Toggle(isOn: $leaveReminder) { Label("Me prévenir quand partir à la gare", systemImage: "figure.walk.departure") }
+                        .onChange(of: leaveReminder) { _, on in if on { LeaveReminder.requestPermission() } }
+                } footer: {
+                    Text("Le rappel de départ utilise votre position et le temps de trajet jusqu’à la gare, avec 15 min de marge.")
                 }
                 Section {
                     PhoneLineCard(logo: "ClubGoldLogo", logoHeight: 56, title: nil, number: "0 808 808 330", dial: "0808808330",
@@ -401,5 +416,104 @@ struct LiveTrainsMapView: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 18))
             .padding(.horizontal, 10).padding(.bottom, 6)
+    }
+}
+
+
+// MARK: - Statistiques de voyage
+
+/// Trips of a year from the tickets kept on this iPhone: count, time on board,
+/// 0 € tickets, favourite destinations and trains, trips per month.
+struct TravelStatsView: View {
+    @EnvironmentObject var store: RailStore
+    @State private var year = Calendar.current.component(.year, from: Date())
+    private let gold = Color(red: 0.90, green: 0.76, blue: 0.48)
+    private let paris: Calendar = { var c = Calendar(identifier: .gregorian); c.timeZone = TimeZone(identifier: "Europe/Paris")!; return c }()
+
+    /// One entry per train and departure (copies from several sources count once).
+    private var allTrips: [Ticket] {
+        var seen = Set<String>()
+        return store.tickets
+            .filter { !$0.trainNumber.isEmpty && $0.departure < Date().timeIntervalSince1970 }
+            .sorted { $0.departure < $1.departure }
+            .filter { seen.insert($0.trainNumber + "|" + String(Int($0.departure / 60))).inserted }
+    }
+    private var years: [Int] {
+        let list = Set(allTrips.map { paris.component(.year, from: $0.departureDate) })
+        return list.isEmpty ? [year] : list.sorted(by: >)
+    }
+    private var trips: [Ticket] { allTrips.filter { paris.component(.year, from: $0.departureDate) == year } }
+    private var hoursOnBoard: Double { trips.reduce(0) { $0 + max(0, $1.arrival - $1.departure) } / 3600 }
+    private func isFree(_ t: Ticket) -> Bool {
+        let digits = t.priceLabel.filter(\.isNumber)
+        return t.source == "maxJeune" || (!digits.isEmpty && digits.allSatisfy { $0 == "0" })
+    }
+    private func top(_ key: (Ticket) -> String, _ n: Int = 3) -> [(String, Int)] {
+        Dictionary(grouping: trips, by: key).map { ($0.key, $0.value.count) }
+            .filter { !$0.0.isEmpty }.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }.prefix(n).map { $0 }
+    }
+    private struct MonthCount: Identifiable { let month: Int; let count: Int; var id: Int { month } }
+    private var perMonth: [MonthCount] {
+        (1...12).map { m in MonthCount(month: m, count: trips.filter { paris.component(.month, from: $0.departureDate) == m }.count) }
+    }
+    private func monthName(_ m: Int) -> String {
+        let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR")
+        return String(f.shortMonthSymbols[m - 1].prefix(3)).capitalized
+    }
+
+    var body: some View {
+        List {
+            if years.count > 1 {
+                Picker("Année", selection: $year) { ForEach(years, id: \.self) { Text(String($0)).tag($0) } }
+                    .pickerStyle(.segmented)
+            }
+            Section {
+                HStack(spacing: 10) {
+                    tile("\(trips.count)", trips.count > 1 ? "trajets" : "trajet")
+                    tile(String(format: "%.0f h", hoursOnBoard), "à bord")
+                    tile("\(trips.filter(isFree).count)", "billets à 0 €")
+                }.listRowBackground(Color.clear).listRowInsets(EdgeInsets())
+            }
+            if !trips.isEmpty {
+                Section("Trajets par mois") {
+                    Chart(perMonth) { item in
+                        BarMark(x: .value("Mois", monthName(item.month)), y: .value("Trajets", item.count))
+                            .foregroundStyle(gold).cornerRadius(3)
+                    }
+                    .chartYAxis { AxisMarks(position: .leading) }
+                    .frame(height: 170).padding(.vertical, 6)
+                }
+                Section("Destinations favorites") {
+                    ForEach(top { $0.destination }, id: \.0) { row($0.0, $0.1) }
+                }
+                Section("Trains les plus pris") {
+                    ForEach(top({ $0.trainNumber }), id: \.0) { item in
+                        let label = trips.first { $0.trainNumber == item.0 }?.trainLabel ?? ""
+                        row(label.isEmpty ? "Train \(item.0)" : (label.contains(item.0) ? label : label + " " + item.0), item.1)
+                    }
+                }
+            } else {
+                Text("Aucun trajet passé pour \(String(year)).").foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("Statistiques \(String(year))")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { if !years.contains(year), let first = years.first { year = first } }
+    }
+
+    private func tile(_ value: String, _ label: String) -> some View {
+        VStack(spacing: 4) {
+            Text(value).font(.system(size: 26, weight: .semibold, design: .rounded)).monospacedDigit().foregroundStyle(gold)
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 14)
+        .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 14))
+    }
+    private func row(_ title: String, _ count: Int) -> some View {
+        HStack {
+            Text(title).lineLimit(1)
+            Spacer()
+            Text("\(count)×").monospacedDigit().foregroundStyle(.secondary)
+        }
     }
 }

@@ -262,6 +262,7 @@ struct TicketDetail: View {
                         TicketStopsTimeline(schedule: schedule, ticket: ticket)
                     }
                     TrainCompositionCard(ticket: ticket)
+                    TripExtrasCard(ticket: ticket)
                     Button { trainDetails = true } label: {
                         HStack {
                             Label("Informations du train", systemImage: "tram.fill")
@@ -1356,4 +1357,88 @@ struct TicketLiveLine: View {
             }
         }
     }
+}
+
+
+// MARK: - Partager le trajet · Gare d'arrivée
+
+/// Live tracking link to send to someone, and the arrival station's page with
+/// where the traveller's coach stops (head or tail of the train).
+struct TripExtrasCard: View {
+    let ticket: Ticket
+    @State private var shareItem: ShareItem?
+    @State private var sharing = false
+    @State private var shareError = false
+    @State private var stationPage: URL?
+    private struct ShareItem: Identifiable { let id = UUID(); let text: String }
+
+    private var position: String? {
+        TrainCompositionStore.coachPosition(train: ticket.trainNumber, departure: ticket.departureDate, coach: ticket.coach)
+    }
+    private var positionHint: String? {
+        guard let position, !ticket.coach.isEmpty else { return nil }
+        switch position {
+        case "en tête": return "Voiture \(ticket.coach) en tête : à l’arrivée, vous serez à l’avant du train, côté butoir en gare terminus."
+        case "en queue": return "Voiture \(ticket.coach) en queue : à l’arrivée, vous serez à l’arrière du train, côté entrée du quai."
+        default: return "Voiture \(ticket.coach) au milieu du train."
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if ticket.arrivalDate > Date() {
+                Button {
+                    sharing = true
+                    Task {
+                        let link = await OllivRailServer.shareLink(tripID: ticket.id)
+                        sharing = false
+                        if let link {
+                            shareItem = ShareItem(text: "Suis mon trajet en direct (\(ticket.origin) → \(ticket.destination)) : \(link.absoluteString)")
+                        } else { shareError = true }
+                    }
+                } label: {
+                    row("Partager mon trajet en direct", "location.fill.viewfinder", busy: sharing)
+                }.buttonStyle(.plain).disabled(sharing)
+            }
+            Button {
+                let station = Station(id: "", name: ticket.destination, latitude: 0, longitude: 0)
+                stationPage = garesEtConnexionsURL(for: station).deletingLastPathComponent()
+            } label: {
+                row("Gare d’arrivée : services et plan", "map", busy: false)
+            }.buttonStyle(.plain)
+            if let positionHint {
+                Label(positionHint, systemImage: "figure.walk")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6)
+            }
+        }
+        .sheet(item: $shareItem) { item in ShareSheet(items: [item.text]).ignoresSafeArea() }
+        .sheet(item: Binding(get: { stationPage.map { IdentifiedURL(url: $0) } }, set: { stationPage = $0?.url })) {
+            SafariSheet(url: $0.url).ignoresSafeArea()
+        }
+        .alert("Partage indisponible", isPresented: $shareError) { Button("OK", role: .cancel) {} } message: {
+            Text("Le serveur ne suit pas encore ce trajet. Réessayez dans les 3 jours avant le départ, avec une connexion internet.")
+        }
+    }
+
+    private func row(_ title: String, _ icon: String, busy: Bool) -> some View {
+        HStack {
+            Label(title, systemImage: icon)
+            Spacer()
+            if busy { ProgressView().controlSize(.small) } else { Image(systemName: "chevron.right").font(.caption) }
+        }.font(.subheadline).padding(16)
+            .background(RailTheme.card, in: Capsule())
+            .overlay(Capsule().stroke(.white.opacity(0.15)))
+            .foregroundStyle(RailTheme.ink)
+    }
+}
+
+private struct IdentifiedURL: Identifiable { let url: URL; var id: String { url.absoluteString } }
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

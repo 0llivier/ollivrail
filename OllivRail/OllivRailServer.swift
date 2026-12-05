@@ -43,6 +43,15 @@ import ActivityKit
         return data
     }
 
+    /// Public tracking link for one trip (no name, coach or seat on the page).
+    static func shareLink(tripID: String) async -> URL? {
+        guard let deviceToken,
+              let data = await request("POST", "v1/share", ["deviceToken": deviceToken, "tripId": tripID]),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let link = json["url"] as? String else { return nil }
+        return URL(string: link)
+    }
+
     static func didReceive(deviceToken data: Data) {
         deviceToken = data.map { String(format: "%02x", $0) }.joined()
         Task { await register() }

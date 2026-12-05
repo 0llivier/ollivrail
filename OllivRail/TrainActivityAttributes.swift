@@ -1,4 +1,32 @@
 import Foundation
+
+/// Next train shown by the home-screen widget, shared through the App Group.
+struct NextTrainSnapshot: Codable, Hashable {
+    var ticketID: String
+    var trainLabel: String
+    var origin: String
+    var destination: String
+    var departure: Date
+    var arrival: Date
+    var platform: String?
+    var coach: String
+    var seat: String
+    var delayMinutes: Int
+    var cancelled: Bool
+    var updatedAt: Date
+
+    static let appGroup = "group.app.maxrail.reconstruction"
+    private static let key = "nextstop.widget.nextTrain"
+    static func save(_ snapshot: NextTrainSnapshot?) {
+        guard let defaults = UserDefaults(suiteName: appGroup) else { return }
+        if let snapshot, let data = try? JSONEncoder().encode(snapshot) { defaults.set(data, forKey: key) }
+        else { defaults.removeObject(forKey: key) }
+    }
+    static func load() -> NextTrainSnapshot? {
+        guard let data = UserDefaults(suiteName: appGroup)?.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(NextTrainSnapshot.self, from: data)
+    }
+}
 #if canImport(ActivityKit)
 import ActivityKit
 

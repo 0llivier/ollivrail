@@ -1,5 +1,9 @@
 import Foundation
 import ActivityKit
+import WidgetKit
+import MapKit
+import EventKit
+import AppIntents
 import BackgroundTasks
 import CoreLocation
 import UserNotifications
@@ -83,6 +87,36 @@ import UserNotifications
         TripBackgroundKeeper.shared.update(active: !candidates.isEmpty)
         scheduleBackgroundRefresh()
         for ticket in candidates { await show(ticket, now: now) }
+        await updateWidget(tickets, now: now)
+        await LeaveReminder.update(tickets, now: now)
+        CalendarSync.sync(tickets)
+    }
+
+    /// Next train for the home-screen widget (live platform and delay in the last 3 h).
+    private static var lastWidgetSnapshot: NextTrainSnapshot?
+    private static func updateWidget(_ tickets: [Ticket], now: Date) async {
+        let next = tickets
+            .filter { $0.arrival > now.timeIntervalSince1970 && !$0.trainNumber.isEmpty }
+            .sorted { $0.departure < $1.departure }.first
+        guard let next else {
+            if lastWidgetSnapshot != nil { NextTrainSnapshot.save(nil); lastWidgetSnapshot = nil; WidgetCenter.shared.reloadAllTimelines() }
+            return
+        }
+        var snapshot = NextTrainSnapshot(
+            ticketID: next.id, trainLabel: label(for: next), origin: next.origin, destination: next.destination,
+            departure: next.departureDate, arrival: next.arrivalDate, platform: nil,
+            coach: next.coach, seat: next.seat, delayMinutes: 0, cancelled: false, updatedAt: now)
+        if next.departure - now.timeIntervalSince1970 < 3 * 3600 {
+            let live = await liveState(for: next)
+            snapshot.platform = live.platform
+            snapshot.delayMinutes = live.departureDelayMinutes
+            snapshot.cancelled = live.cancelled
+        }
+        var compared = snapshot; compared.updatedAt = lastWidgetSnapshot?.updatedAt ?? now
+        guard compared != lastWidgetSnapshot else { return }
+        NextTrainSnapshot.save(snapshot)
+        lastWidgetSnapshot = snapshot
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     private static func show(_ ticket: Ticket, now: Date) async {
@@ -279,6 +313,7 @@ import UserNotifications
         if OllivRailServer.handlesAlerts { center.removePendingNotificationRequests(withIdentifiers: ["trip-arrival-" + ticket.id]); return }
         for (i, message) in messages.enumerated() {
             let content = UNMutableNotificationContent()
+            content.interruptionLevel = .timeSensitive
             content.title = message.0; content.body = message.1; content.sound = .default
             content.threadIdentifier = "trip-" + ticket.id; content.userInfo = ["ticketID": ticket.id]
             try? await center.add(UNNotificationRequest(identifier: "trip-\(ticket.id)-\(Date().timeIntervalSince1970)-\(i)", content: content, trigger: nil))
@@ -289,6 +324,7 @@ import UserNotifications
         let fire = arrival.addingTimeInterval(-5 * 60).timeIntervalSinceNow
         if !state.cancelled, fire > 5 {
             let content = UNMutableNotificationContent()
+            content.interruptionLevel = .timeSensitive
             content.title = "🚆 Arrivée dans 5 minutes"
             content.body = "\(label) arrive à \(ticket.destination) à \(hhmm(arrival)). Prépare tes affaires."
             content.sound = .default; content.threadIdentifier = "trip-" + ticket.id; content.userInfo = ["ticketID": ticket.id]
@@ -340,4 +376,189 @@ import UserNotifications
         Task { @MainActor in TrainLiveActivityManager.refresh(with: []) }
     }
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {}
+}
+
+
+// MARK: - Rappel « Il est temps de partir »
+
+/// Local notification telling when to leave for the station: travel time to the
+/// departure station (public transport, otherwise car or walking) from the last
+/// known position, plus 15 min of margin, recomputed every 15 min.
+@MainActor enum LeaveReminder {
+    private static var lastRun = Date.distantPast
+    private static var stationCache: [String: CLLocationCoordinate2D] = [:]
+    static var enabled: Bool { UserDefaults.standard.object(forKey: "nextstop.leaveReminder") as? Bool ?? true }
+    private static let locationManager = CLLocationManager()
+    static func requestPermission() {
+        if locationManager.authorizationStatus == .notDetermined { locationManager.requestWhenInUseAuthorization() }
+    }
+
+    static func update(_ tickets: [Ticket], now: Date) async {
+        guard enabled, now.timeIntervalSince(lastRun) > 15 * 60 else { return }
+        let next = tickets.filter { $0.departure > now.timeIntervalSince1970 + 10 * 60 && $0.departure < now.timeIntervalSince1970 + 5 * 3600 }
+            .sorted { $0.departure < $1.departure }.first
+        let center = UNUserNotificationCenter.current()
+        let pending = await center.pendingNotificationRequests().map(\.identifier).filter { $0.hasPrefix("leave-") }
+        guard let next else { center.removePendingNotificationRequests(withIdentifiers: pending); return }
+        lastRun = now
+        let manager = locationManager
+        guard [.authorizedWhenInUse, .authorizedAlways].contains(manager.authorizationStatus),
+              let here = manager.location, now.timeIntervalSince(here.timestamp) < 3600,
+              let station = await coordinate(of: next.origin) else { return }
+        let stationLocation = CLLocation(latitude: station.latitude, longitude: station.longitude)
+        let id = "leave-" + next.id
+        center.removePendingNotificationRequests(withIdentifiers: pending)
+        if here.distance(from: stationLocation) < 500 { return }   // already at the station
+        guard let travel = await travelTime(from: here.coordinate, to: station) else { return }
+        let live = await TrainLiveActivityManager.liveState(for: next)
+        let leaveAt = live.realDeparture.addingTimeInterval(-travel - 15 * 60)
+        guard leaveAt > now.addingTimeInterval(60) else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "🚶 C’est l’heure de partir"
+        let voie = live.platform.map { " Voie \($0)." } ?? ""
+        content.body = "Train \(next.trainNumber) à \(hhmm(live.realDeparture)) depuis \(next.origin) : environ \(Int((travel / 60).rounded())) min pour y aller.\(voie)"
+        content.sound = .default
+        content.interruptionLevel = .timeSensitive
+        content.threadIdentifier = "trip-" + next.id
+        content.userInfo = ["ticketID": next.id]
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: leaveAt.timeIntervalSince(now), repeats: false)
+        try? await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
+    }
+
+    private static func hhmm(_ date: Date) -> String {
+        let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR")
+        f.timeZone = TimeZone(identifier: "Europe/Paris"); f.dateFormat = "HH:mm"
+        return f.string(from: date)
+    }
+    private static func coordinate(of station: String) async -> CLLocationCoordinate2D? {
+        if let known = stationCache[station] { return known }
+        let request = MKLocalSearch.Request()
+        request.naturalLanguageQuery = station.lowercased().hasPrefix("gare") ? station : "Gare " + station
+        request.region = MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 46.6, longitude: 2.4),
+                                            span: MKCoordinateSpan(latitudeDelta: 12, longitudeDelta: 14))
+        guard let item = try? await MKLocalSearch(request: request).start().mapItems.first else { return nil }
+        let c = item.placemark.coordinate
+        stationCache[station] = c
+        return c
+    }
+    private static func travelTime(from: CLLocationCoordinate2D, to: CLLocationCoordinate2D) async -> TimeInterval? {
+        let distance = CLLocation(latitude: from.latitude, longitude: from.longitude)
+            .distance(from: CLLocation(latitude: to.latitude, longitude: to.longitude))
+        let types: [MKDirectionsTransportType] = distance < 1500 ? [.walking] : [.transit, .automobile]
+        for type in types {
+            let request = MKDirections.Request()
+            request.source = MKMapItem(placemark: MKPlacemark(coordinate: from))
+            request.destination = MKMapItem(placemark: MKPlacemark(coordinate: to))
+            request.transportType = type
+            if let eta = try? await MKDirections(request: request).calculateETA() { return eta.expectedTravelTime }
+        }
+        return nil
+    }
+}
+
+// MARK: - Trajets dans le Calendrier
+
+/// Optional: each upcoming trip becomes an event in a « NextStop » calendar,
+/// updated when the ticket changes and removed when it disappears.
+@MainActor enum CalendarSync {
+    static let store = EKEventStore()
+    private static let enabledKey = "nextstop.calendarSync"
+    private static let calendarKey = "nextstop.calendarID"
+    private static let eventsKey = "nextstop.calendarEvents"
+    static var enabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+
+    static func setEnabled(_ on: Bool) async -> Bool {
+        if on {
+            let granted = (try? await store.requestFullAccessToEvents()) ?? false
+            UserDefaults.standard.set(granted, forKey: enabledKey)
+            if granted { sync(TrainLiveActivityManager.lastTickets) }
+            return granted
+        }
+        UserDefaults.standard.set(false, forKey: enabledKey)
+        return false
+    }
+
+    private static func calendar() -> EKCalendar? {
+        if let id = UserDefaults.standard.string(forKey: calendarKey), let found = store.calendar(withIdentifier: id) { return found }
+        let calendar = EKCalendar(for: .event, eventStore: store)
+        calendar.title = "NextStop"
+        calendar.cgColor = CGColor(red: 0.90, green: 0.76, blue: 0.48, alpha: 1)
+        guard let source = store.defaultCalendarForNewEvents?.source
+                ?? store.sources.first(where: { $0.sourceType == .calDAV })
+                ?? store.sources.first(where: { $0.sourceType == .local }) else { return nil }
+        calendar.source = source
+        guard (try? store.saveCalendar(calendar, commit: true)) != nil else { return nil }
+        UserDefaults.standard.set(calendar.calendarIdentifier, forKey: calendarKey)
+        return calendar
+    }
+
+    static func sync(_ tickets: [Ticket]) {
+        guard enabled, EKEventStore.authorizationStatus(for: .event) == .fullAccess, let calendar = calendar() else { return }
+        let now = Date().timeIntervalSince1970
+        var seen = Set<String>()
+        let upcoming = tickets.filter { $0.arrival > now && !$0.trainNumber.isEmpty }
+            .sorted { $0.departure < $1.departure }
+            .filter { seen.insert($0.trainNumber + "|" + String(Int($0.departure / 60))).inserted }
+        var map = UserDefaults.standard.dictionary(forKey: eventsKey) as? [String: String] ?? [:]
+        var keep = Set<String>()
+        for t in upcoming {
+            let key = t.trainNumber + "|" + String(Int(t.departure / 60))
+            keep.insert(key)
+            let event = map[key].flatMap { store.event(withIdentifier: $0) } ?? EKEvent(eventStore: store)
+            let raw = t.trainLabel.trimmingCharacters(in: .whitespaces)
+            let label = raw.contains(t.trainNumber) ? raw : (raw.isEmpty ? "Train" : raw) + " " + t.trainNumber
+            let title = "🚆 \(label) · \(t.origin) → \(t.destination)"
+            let notes = [t.coach.isEmpty ? nil : "Voiture \(t.coach)", t.seat.isEmpty ? nil : "Place \(t.seat)",
+                         t.fareName.isEmpty ? nil : t.fareName].compactMap { $0 }.joined(separator: " · ")
+            if event.title == title, event.startDate == t.departureDate, event.endDate == t.arrivalDate, event.notes == notes { continue }
+            event.calendar = calendar
+            event.title = title
+            event.startDate = t.departureDate
+            event.endDate = t.arrivalDate
+            event.location = t.origin
+            event.notes = notes
+            event.url = URL(string: "ollivrail://trip/" + t.id)
+            if (try? store.save(event, span: .thisEvent, commit: false)) != nil { map[key] = event.eventIdentifier }
+        }
+        for (key, id) in map where !keep.contains(key) {
+            // A trip no longer in the list (exchanged or cancelled) leaves the calendar; past trips stay.
+            if let event = store.event(withIdentifier: id), event.startDate > Date() { try? store.remove(event, span: .thisEvent, commit: false) }
+            map.removeValue(forKey: key)
+        }
+        try? store.commit()
+        UserDefaults.standard.set(map, forKey: eventsKey)
+    }
+}
+
+// MARK: - Siri et Raccourcis
+
+struct NextTrainIntent: AppIntent {
+    static var title: LocalizedStringResource = "Mon prochain train"
+    static var description = IntentDescription("Heure, voie, voiture et retard de votre prochain train.")
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard let t = NextTrainSnapshot.load(), t.arrival > Date() else {
+            return .result(dialog: IntentDialog(stringLiteral: "Aucun train n’est prévu pour le moment."))
+        }
+        let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR"); f.timeZone = TimeZone(identifier: "Europe/Paris")
+        f.dateFormat = Calendar.current.isDateInToday(t.departure) ? "HH'h'mm" : "EEEE d MMMM 'à' HH'h'mm"
+        let dep = t.departure.addingTimeInterval(Double(t.delayMinutes) * 60)
+        var text = "\(t.trainLabel) pour \(t.destination), départ \(Calendar.current.isDateInToday(t.departure) ? "à " : "le ")\(f.string(from: dep)) de \(t.origin)."
+        if t.cancelled { text = "Attention, \(t.trainLabel) de \(f.string(from: t.departure)) est supprimé." }
+        else {
+            if t.delayMinutes > 0 { text += " Retard de \(t.delayMinutes) minutes." }
+            if let p = t.platform { text += " Voie \(p)." }
+            if !t.coach.isEmpty { text += " Voiture \(t.coach)" + (t.seat.isEmpty ? "." : ", place \(t.seat).") }
+        }
+        return .result(dialog: IntentDialog(stringLiteral: text))
+    }
+}
+
+struct NextStopShortcuts: AppShortcutsProvider {
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(intent: NextTrainIntent(),
+                    phrases: ["Mon prochain train sur \(.applicationName)",
+                              "Prochain train \(.applicationName)",
+                              "Quel est mon prochain train sur \(.applicationName)"],
+                    shortTitle: "Prochain train", systemImageName: "tram.fill")
+    }
 }

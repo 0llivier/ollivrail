@@ -37,7 +37,9 @@
 		<string>_http._tcp</string>
 	</array>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>OllivRail utilise votre position pour afficher la vitesse et enregistrer votre trajet lorsque vous démarrez le suivi OnWay.</string>
+	<string>NextStop utilise votre position pour afficher la vitesse pendant le trajet et pour vous prévenir quand il est temps de partir à la gare.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>NextStop ajoute vos trajets à un calendrier « NextStop » et le met à jour en cas d’échange ou d’annulation.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>location</string>
