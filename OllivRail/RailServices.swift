@@ -288,3 +288,86 @@ enum UICStationNames {
         lock.lock(); cache = map; lock.unlock()
     }
 }
+
+
+// MARK: - Info trafic SNCF Voyageurs (grandes lignes)
+
+/// Public traffic messages of sncf-voyageurs.com by axis (Nord, Est, Sud-Est,
+/// Ouest-Sud-Ouest): incidents, delays and works with their cause, read like
+/// the official « Informations trafic » page. Cached 5 minutes.
+enum SNCFTrafficInfo {
+    struct Item: Decodable, Hashable, Identifiable {
+        let type: String?
+        let title: String
+        let description: String?
+        let updatedAt: String?
+        var id: String { title + (updatedAt ?? "") }
+        /// Description without HTML, paragraphs kept, links dropped.
+        var text: String {
+            var t = description ?? ""
+            t = t.replacingOccurrences(of: "</p>", with: "\n").replacingOccurrences(of: "<br>", with: "\n")
+            t = t.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            for (a, b) in [("&nbsp;", " "), ("&amp;", "&"), ("&#39;", "’"), ("&quot;", "\""), ("&rsquo;", "’")] { t = t.replacingOccurrences(of: a, with: b) }
+            let lines = t.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && !$0.lowercased().contains("cliquez ci-contre") }
+            return lines.joined(separator: "\n")
+        }
+        var updated: Date? { ISO8601DateFormatter.fractional.date(from: updatedAt ?? "") ?? ISO8601DateFormatter().date(from: updatedAt ?? "") }
+        var isWorks: Bool { (type ?? "").lowercased().contains("travaux") }
+    }
+    private struct Response: Decodable { let perturbation, retard, travaux, information: [Item]? }
+
+    private static let axes: [(String, [String])] = [
+        ("Sud-Est", ["gare de lyon", "lyon", "marseille", "montpellier", "nimes", "valence", "avignon", "grenoble", "geneve", "nice",
+                     "toulon", "dijon", "bellegarde", "annecy", "chambery", "perpignan", "creusot", "macon", "aix-en-provence", "beziers",
+                     "narbonne", "cannes", "antibes", "saint-etienne", "besancon", "lausanne", "milan", "turin", "modane"]),
+        ("Est", ["paris est", "strasbourg", "metz", "nancy", "reims", "mulhouse", "champagne", "colmar", "luxembourg", "francfort", "stuttgart"]),
+        ("Nord", ["paris nord", "lille", "arras", "douai", "dunkerque", "calais", "valenciennes", "amiens", "bruxelles", "londres", "tourcoing"]),
+        ("Ouest-Sud-Ouest", ["montparnasse", "bordeaux", "rennes", "nantes", "brest", "tours", "poitiers", "toulouse", "angers", "le mans",
+                             "la rochelle", "quimper", "hendaye", "bayonne", "saint-malo", "lorient", "vannes", "angouleme", "biarritz", "pau"]),
+    ]
+    private static func fold(_ s: String) -> String {
+        s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "fr_FR")).lowercased()
+    }
+    static func axes(for stations: [String]) -> [String] {
+        let names = stations.map(fold)
+        return axes.filter { axis in names.contains { n in axis.1.contains { n.contains($0) } } }.map(\.0)
+    }
+
+    private static var cache: [String: (Date, [Item])] = [:]
+    private static func fetch(_ axis: String) async -> [Item] {
+        if let (at, items) = cache[axis], Date().timeIntervalSince(at) < 300 { return items }
+        let now = ISO8601DateFormatter.fractional.string(from: Date())
+        var c = URLComponents(string: "https://www.sncf-voyageurs.com/api/bff/informations/")!
+        c.queryItems = [.init(name: "perimetreAffichage", value: axis), .init(name: "language", value: "fr"),
+                        .init(name: "startDateRange", value: now), .init(name: "endDateRange", value: now)]
+        guard let url = c.url, let (data, response) = try? await URLSession.shared.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let r = try? JSONDecoder().decode(Response.self, from: data) else { return cache[axis]?.1 ?? [] }
+        let items = (r.perturbation ?? []) + (r.retard ?? []) + (r.travaux ?? []) + (r.information ?? [])
+        cache[axis] = (Date(), items)
+        return items
+    }
+
+    /// Messages for a train: incidents of its axis first (those naming one of
+    /// its stations at the top), works only when they name one of its stations.
+    static func items(for stations: [String]) async -> [Item] {
+        var all: [Item] = []
+        for axis in axes(for: stations) { all += await fetch(axis) }
+        let names = stations.map(fold).flatMap { n -> [String] in
+            [n] + n.split(whereSeparator: { " -".contains($0) }).map(String.init).filter { $0.count >= 5 }
+        }
+        func concerns(_ i: Item) -> Bool { let hay = fold(i.title + " " + i.text); return names.contains { hay.contains($0) } }
+        var seen = Set<String>()
+        let unique = all.filter { seen.insert($0.title).inserted }
+        let incidents = unique.filter { !$0.isWorks }.sorted { concerns($0) && !concerns($1) }
+        let works = unique.filter { $0.isWorks && concerns($0) }
+        return incidents + works
+    }
+}
+
+extension ISO8601DateFormatter {
+    static let fractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
+    }()
+}

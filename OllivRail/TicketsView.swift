@@ -262,6 +262,7 @@ struct TicketDetail: View {
                         TicketStopsTimeline(schedule: schedule, ticket: ticket)
                     }
                     TrainCompositionCard(ticket: ticket)
+                    TrafficInfoCard(ticket: ticket, stops: schedule?.stops.map(\.name) ?? [])
                     TripExtrasCard(ticket: ticket)
                     Button { trainDetails = true } label: {
                         HStack {
@@ -1441,4 +1442,56 @@ struct ShareSheet: UIViewControllerRepresentable {
         UIActivityViewController(activityItems: items, applicationActivities: nil)
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+
+// MARK: - Info trafic officielle (SNCF Voyageurs)
+
+/// Official traffic messages for the train's line, with their cause
+/// (accident, weather, works…), shown in the two days before departure.
+struct TrafficInfoCard: View {
+    let ticket: Ticket
+    let stops: [String]
+    @State private var items: [SNCFTrafficInfo.Item] = []
+    @State private var expanded: String?
+    private let amber = Color(red: 1.0, green: 0.72, blue: 0.30)
+
+    private var relevant: Bool {
+        ticket.departure < Date().timeIntervalSince1970 + 2 * 86_400 && ticket.arrival > Date().timeIntervalSince1970 - 3600
+    }
+    var body: some View {
+        Group {
+            if relevant && !items.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Info trafic SNCF", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold)).foregroundStyle(amber)
+                    ForEach(items.prefix(3)) { item in
+                        Button { withAnimation(.easeInOut(duration: 0.2)) { expanded = expanded == item.id ? nil : item.id } } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .top) {
+                                    Text(item.title).font(.subheadline.weight(.semibold)).multilineTextAlignment(.leading)
+                                    Spacer(minLength: 6)
+                                    Image(systemName: "chevron.down").font(.caption2.weight(.bold))
+                                        .rotationEffect(.degrees(expanded == item.id ? 0 : -90)).foregroundStyle(.secondary)
+                                }
+                                Text(item.text).font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(expanded == item.id ? nil : 2).multilineTextAlignment(.leading)
+                                if let d = item.updated {
+                                    Text("Mis à jour " + d.formatted(.relative(presentation: .named).locale(Locale(identifier: "fr_FR"))))
+                                        .font(.caption2).foregroundStyle(.tertiary)
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+                .padding(16)
+                .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 18))
+                .overlay(RoundedRectangle(cornerRadius: 18).stroke(amber.opacity(0.25)))
+            }
+        }
+        .task(id: stops.count) {
+            guard relevant else { return }
+            items = await SNCFTrafficInfo.items(for: [ticket.origin, ticket.destination] + stops)
+        }
+    }
 }
