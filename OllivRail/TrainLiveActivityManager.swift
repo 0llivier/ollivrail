@@ -101,6 +101,7 @@ import WatchConnectivity
         await WeatherWatch.check(tickets, now: now)
         await MorningBrief.plan(tickets, now: now)
         await FavoriteRoutes.refreshWidget()
+        await MaxAlerts.check()
         MonthlyRecap.sendIfDue(now: now)
         if now.timeIntervalSince(lastFollowedCheck) > 600 { lastFollowedCheck = now; await FollowedTrains.check() }
         await updateWidget(tickets, now: now)

@@ -269,6 +269,9 @@ struct AccountView: View {
                     NavigationLink { BadgesView() } label: {
                         Label("Badges et CO₂ évité", systemImage: "rosette")
                     }
+                    NavigationLink { MaxPlannerView() } label: {
+                        Label("Places MAX JEUNE et alertes", systemImage: "ticket")
+                    }
                     NavigationLink { TripSearchView() } label: {
                         Label("Rechercher un trajet", systemImage: "magnifyingglass")
                     }

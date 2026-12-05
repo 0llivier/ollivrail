@@ -2,6 +2,7 @@ import SwiftUI
 import MapKit
 import UserNotifications
 import WidgetKit
+import WebKit
 
 private let railGold = Color(red: 0.90, green: 0.76, blue: 0.48)
 private func railHHmm(_ date: Date) -> String {
@@ -429,5 +430,215 @@ struct TicketRailCards: View {
             return String(text[range]).trimmingCharacters(in: .whitespaces)
         }
         return "Ouvre tes voyages dans SNCF Connect pour échanger ou annuler ce billet."
+    }
+}
+
+// MARK: - Alertes MAX JEUNE (MAX PLANNER)
+
+/// Reads the official MAX PLANNER (free MAX JEUNE seats per train) inside the
+/// traveller's own MAX JEUNE session, in a hidden page of the official site.
+@MainActor final class MaxPlanner: NSObject, WKNavigationDelegate {
+    static let shared = MaxPlanner()
+    struct Proposal: Decodable, Identifiable, Hashable {
+        let arr, dep, num: String
+        let count: Int
+        let orig, dest: String?
+        let type: String?
+        var id: String { num + dep }
+        var departure: Date? { MaxPlanner.parse(dep) }
+        var arrival: Date? { MaxPlanner.parse(arr) }
+    }
+    struct StationRef: Codable, Hashable, Identifiable { let codeStation: String; let station: String; var id: String { codeStation } }
+    private static let origin = "https://www.maxjeune-tgvinoui.sncf"
+    private var ready = false
+    private var waiters: [CheckedContinuation<Bool, Never>] = []
+
+    private lazy var webView: WKWebView = {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = WKWebsiteDataStore(forIdentifier: TicketAccountProvider.maxJeune.dataStoreID)
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700), configuration: config)
+        view.navigationDelegate = self
+        return view
+    }()
+
+    nonisolated static func parse(_ s: String) -> Date? {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd'T'HH:mm"; f.timeZone = TimeZone(identifier: "Europe/Paris")
+        return f.date(from: s)
+    }
+
+    private func prepare() async -> Bool {
+        if ready, webView.url?.host?.hasSuffix("maxjeune-tgvinoui.sncf") == true { return true }
+        webView.load(URLRequest(url: URL(string: Self.origin + "/sncf-connect/max-planner")!))
+        return await withCheckedContinuation { c in
+            waiters.append(c)
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(25))
+                self?.finish(false)
+            }
+        }
+    }
+    private func finish(_ ok: Bool) {
+        ready = ok
+        let w = waiters; waiters = []
+        w.forEach { $0.resume(returning: ok) }
+    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        finish(webView.url?.host?.hasSuffix("maxjeune-tgvinoui.sncf") == true)
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(false) }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { finish(false) }
+
+    private func get(_ path: String) async -> Data? {
+        guard await prepare() else { return nil }
+        let js = "const r = await fetch(url, {credentials: 'include', headers: {accept: 'application/json'}}); if (!r.ok) return ''; return await r.text();"
+        guard let text = try? await webView.callAsyncJavaScript(js, arguments: ["url": Self.origin + path], contentWorld: .page) as? String,
+              !text.isEmpty else { ready = false; return nil }
+        return Data(text.utf8)
+    }
+
+    func stations(_ label: String) async -> [StationRef] {
+        let q = label.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? label
+        struct R: Decodable { let stations: [StationRef] }
+        guard let data = await get("/api/public/refdata/freeplaces-stations?label=" + q) else { return [] }
+        return (try? JSONDecoder().decode(R.self, from: data))?.stations ?? []
+    }
+
+    /// Trains of one day with their number of free MAX JEUNE seats; nil if the session is not available.
+    func proposals(from: String, to: String, day: Date) async -> [Proposal]? {
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: "Europe/Paris")!
+        let start = cal.startOfDay(for: day)
+        let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let stamp = iso.string(from: start)
+        struct R: Decodable { let proposals: [Proposal] }
+        guard let data = await get("/api/public/refdata/search-freeplaces-proposals?destination=\(to)&origin=\(from)&departureDateTime=\(stamp)") else { return nil }
+        return (try? JSONDecoder().decode(R.self, from: data))?.proposals.sorted { $0.dep < $1.dep }
+    }
+}
+
+struct MaxAlert: Codable, Identifiable, Hashable {
+    var id = UUID().uuidString
+    let from: MaxPlanner.StationRef
+    let to: MaxPlanner.StationRef
+    let day: String          // yyyy-MM-dd
+    var train: String?       // nil: any train of the day
+    var lastCount: Int = 0
+}
+
+@MainActor enum MaxAlerts {
+    private static let key = "nextstop.maxAlerts"
+    static func all() -> [MaxAlert] {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
+        return (try? JSONDecoder().decode([MaxAlert].self, from: data)) ?? []
+    }
+    static func save(_ list: [MaxAlert]) {
+        if let data = try? JSONEncoder().encode(list) { UserDefaults.standard.set(data, forKey: key) }
+    }
+    private static var lastCheck = Date.distantPast
+    /// Notifies when a watched train goes from 0 to at least one free MAX JEUNE seat.
+    static func check(force: Bool = false) async {
+        guard force || Date().timeIntervalSince(lastCheck) > 600 else { return }
+        lastCheck = Date()
+        let today = railServiceDate(Date())
+        var list = all().filter { $0.day >= today }
+        for i in list.indices {
+            let a = list[i]
+            guard let day = ISO8601DateFormatter().date(from: a.day + "T12:00:00Z"),
+                  let proposals = await MaxPlanner.shared.proposals(from: a.from.codeStation, to: a.to.codeStation, day: day) else { continue }
+            let matching = proposals.filter { a.train == nil || $0.num == a.train }
+            let count = matching.map(\.count).reduce(0, +)
+            if count > 0 && a.lastCount == 0, let best = matching.first(where: { $0.count > 0 }) {
+                let c = UNMutableNotificationContent()
+                c.title = "🎟️ Place MAX JEUNE disponible"
+                c.body = "Train \(best.num) \(best.departure.map(railHHmm) ?? "") \(a.from.station) → \(a.to.station) : \(best.count) place\(best.count > 1 ? "s" : "") à 0 €. Réserve vite sur MAX JEUNE."
+                c.sound = .default
+                c.interruptionLevel = .timeSensitive
+                try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop.max." + a.id + "." + String(Int(Date().timeIntervalSince1970)), content: c, trigger: nil))
+            }
+            list[i].lastCount = count
+        }
+        save(list)
+    }
+}
+
+struct MaxPlannerView: View {
+    @State private var fromText = ""
+    @State private var toText = ""
+    @State private var from: MaxPlanner.StationRef?
+    @State private var to: MaxPlanner.StationRef?
+    @State private var suggestions: [MaxPlanner.StationRef] = []
+    @State private var editing = 0
+    @State private var day = Date()
+    @State private var proposals: [MaxPlanner.Proposal] = []
+    @State private var loading = false
+    @State private var error: String?
+    @State private var alerts = MaxAlerts.all()
+
+    var body: some View {
+        List {
+            Section("Trajet") {
+                TextField("Gare de départ", text: $fromText).onChange(of: fromText) { _, v in editing = 0; Task { await suggest(v) } }
+                TextField("Gare d’arrivée", text: $toText).onChange(of: toText) { _, v in editing = 1; Task { await suggest(v) } }
+                ForEach(suggestions) { s in
+                    Button(s.station) {
+                        if editing == 0 { from = s; fromText = s.station } else { to = s; toText = s.station }
+                        suggestions = []
+                    }
+                }
+                DatePicker("Date", selection: $day, in: Date()...Date().addingTimeInterval(30 * 86400), displayedComponents: .date)
+                Button { Task { await search() } } label: {
+                    HStack { Spacer(); if loading { ProgressView() } else { Text("Voir les places MAX").bold() }; Spacer() }
+                }.disabled(from == nil || to == nil || loading)
+                if let error { Text(error).font(.caption).foregroundStyle(.orange) }
+            }
+            if !proposals.isEmpty {
+                Section("Places à 0 €") {
+                    ForEach(proposals) { p in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text("\(p.departure.map(railHHmm) ?? p.dep) → \(p.arrival.map(railHHmm) ?? p.arr)").font(.headline).monospacedDigit()
+                                Text("\(p.type ?? "Train") \(p.num)").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(p.count > 0 ? "\(p.count) place\(p.count > 1 ? "s" : "")" : "Complet").font(.subheadline.bold())
+                                .foregroundStyle(p.count > 0 ? .green : .red)
+                            Button { addAlert(train: p.num) } label: { Image(systemName: "bell.badge") }.buttonStyle(.borderless)
+                        }
+                    }
+                    Button { addAlert(train: nil) } label: { Label("M’alerter dès qu’une place se libère ce jour-là", systemImage: "bell") }
+                    Link("Réserver sur MAX JEUNE", destination: URL(string: "https://www.maxjeune-tgvinoui.sncf/sncf-connect/mes-voyages")!)
+                }
+            }
+            Section("Mes alertes") {
+                if alerts.isEmpty { Text("Touche la cloche d’un train complet pour être prévenu quand une place se libère.").font(.caption).foregroundStyle(.secondary) }
+                ForEach(alerts) { a in
+                    VStack(alignment: .leading) {
+                        Text("\(a.from.station) → \(a.to.station)").font(.subheadline.weight(.semibold))
+                        Text("\(a.day) · " + (a.train.map { "train \($0)" } ?? "tous les trains") + " · " + (a.lastCount > 0 ? "\(a.lastCount) place(s)" : "complet"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .onDelete { alerts.remove(atOffsets: $0); MaxAlerts.save(alerts) }
+            }
+        }
+        .navigationTitle("Places MAX JEUNE")
+    }
+
+    private func suggest(_ text: String) async {
+        guard text.count >= 3, text != from?.station, text != to?.station else { suggestions = []; return }
+        try? await Task.sleep(for: .milliseconds(350))
+        suggestions = Array(await MaxPlanner.shared.stations(text).prefix(5))
+    }
+    private func search() async {
+        guard let from, let to else { return }
+        loading = true; error = nil
+        defer { loading = false }
+        if let r = await MaxPlanner.shared.proposals(from: from.codeStation, to: to.codeStation, day: day) { proposals = r }
+        else { error = "MAX PLANNER indisponible : reconnecte-toi à MAX JEUNE dans Billets › Gérer." }
+    }
+    private func addAlert(train: String?) {
+        guard let from, let to else { return }
+        let count = proposals.filter { train == nil || $0.num == train }.map(\.count).reduce(0, +)
+        alerts.append(MaxAlert(from: from, to: to, day: railServiceDate(day), train: train, lastCount: count))
+        MaxAlerts.save(alerts)
     }
 }
