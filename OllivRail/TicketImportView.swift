@@ -23,6 +23,7 @@ struct TicketImportView: View {
     var onChange: ([Ticket]) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
     @State private var importer = false
+    @State private var scanning = false
     @State private var exporter = false
     @State private var exportedDocument = TicketJSONDocument(data: Data())
     @State private var notice: String?
@@ -56,6 +57,9 @@ struct TicketImportView: View {
                     if isImporting { ProgressView("Import en cours…") }
                     Text("Exports JSON NextStop, PDF, PNG, JPEG et HEIC, jusqu’à 32 Mo. Les billets déjà présents sont conservés ; les doublons ne sont pas ajoutés. Un PDF ou une image est conservé comme document original.")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Scanner") {
+                    Button { scanning = true } label: { Label("Scanner un billet papier (appareil photo)", systemImage: "camera") }
                 }
                 Section("Sauvegarder mes billets") {
                     Button {
@@ -116,6 +120,18 @@ struct TicketImportView: View {
                 }
             }
             .quickLookPreview($previewURL)
+            .fullScreenCover(isPresented: $scanning) {
+                CameraCapture { image in
+                    guard let data = image.jpegData(compressionQuality: 0.92) else { return }
+                    let url = FileManager.default.temporaryDirectory.appendingPathComponent("billet-\(Int(Date().timeIntervalSince1970)).jpg")
+                    do {
+                        try data.write(to: url)
+                        let summary = try library.importFile(url)
+                        onChange(library.tickets)
+                        notice = summary.message
+                    } catch { notice = error.localizedDescription }
+                }.ignoresSafeArea()
+            }
             .sheet(item: $account) { TicketAccountConnectionView(session: store.accountSync.session(for: $0)) }
             .alert("Bibliothèque NextStop", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
                 Button("OK") { notice = nil }

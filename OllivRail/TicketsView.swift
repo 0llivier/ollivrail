@@ -295,6 +295,7 @@ struct TicketDetail: View {
                     ArrivalWeatherCard(ticket: ticket)
                     if ticket.hasBarcode && ticket.arrivalDate > Date() { AddTicketToWallet(ticket: ticket) }
                     TripExtrasCard(ticket: ticket)
+                    TicketPlusCards(ticket: ticket)
                     Button { trainDetails = true } label: {
                         HStack {
                             Label("Informations du train", systemImage: "tram.fill")

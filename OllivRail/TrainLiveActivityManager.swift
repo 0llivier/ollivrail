@@ -76,6 +76,7 @@ import WatchConnectivity
         }
     }
 
+    private static var lastFollowedCheck = Date.distantPast
     private static func run(_ tickets: [Ticket]) async {
         let now = Date()
         // Every trip in its window gets its own Live Activity: with a
@@ -98,6 +99,7 @@ import WatchConnectivity
         if !OllivRailServer.handlesAlerts { await ConnectionWatch.check(tickets, now: now) }
         await TrafficWatch.check(tickets, now: now)
         MonthlyRecap.sendIfDue(now: now)
+        if now.timeIntervalSince(lastFollowedCheck) > 600 { lastFollowedCheck = now; await FollowedTrains.check() }
         await updateWidget(tickets, now: now)
         await LeaveReminder.update(tickets, now: now)
         await BookingReminder.check(tickets, now: now)
@@ -533,6 +535,7 @@ import WatchConnectivity
         if locationManager.authorizationStatus == .notDetermined { locationManager.requestWhenInUseAuthorization() }
     }
 
+    private static var missWarned = Set<String>()
     static func update(_ tickets: [Ticket], now: Date) async {
         guard enabled, now.timeIntervalSince(lastRun) > 15 * 60 else { return }
         let next = tickets.filter { $0.departure > now.timeIntervalSince1970 + 10 * 60 && $0.departure < now.timeIntervalSince1970 + 5 * 3600 }
@@ -552,6 +555,18 @@ import WatchConnectivity
         guard let travel = await travelTime(from: here.coordinate, to: station) else { return }
         let live = await TrainLiveActivityManager.liveState(for: next)
         let leaveAt = live.realDeparture.addingTimeInterval(-travel - 15 * 60)
+        // Already too late to arrive 5 min before departure: urgent warning, once.
+        if live.realDeparture.addingTimeInterval(-travel - 5 * 60) < now, !missWarned.contains(next.id) {
+            missWarned.insert(next.id)
+            let warn = UNMutableNotificationContent()
+            warn.title = "⏱️ Tu risques de rater ton train"
+            warn.body = "Train \(next.trainNumber) à \(hhmm(live.realDeparture)) : il te faut environ \(Int((travel / 60).rounded())) min pour rejoindre \(next.origin). Pars tout de suite."
+                + (live.platform.map { " Voie \($0)." } ?? "")
+            warn.sound = .default
+            warn.interruptionLevel = .timeSensitive
+            warn.userInfo = ["ticketID": next.id]
+            try? await center.add(UNNotificationRequest(identifier: "miss-" + next.id, content: warn, trigger: nil))
+        }
         guard leaveAt > now.addingTimeInterval(60) else { return }
         let content = UNMutableNotificationContent()
         content.title = "🚶 C’est l’heure de partir"
@@ -571,7 +586,7 @@ import WatchConnectivity
         f.timeZone = TimeZone(identifier: "Europe/Paris"); f.dateFormat = "HH:mm"
         return f.string(from: date)
     }
-    private static func coordinate(of station: String) async -> CLLocationCoordinate2D? {
+    static func coordinate(of station: String) async -> CLLocationCoordinate2D? {
         if let known = stationCache[station] { return known }
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = station.lowercased().hasPrefix("gare") ? station : "Gare " + station
@@ -582,7 +597,7 @@ import WatchConnectivity
         stationCache[station] = c
         return c
     }
-    private static func travelTime(from: CLLocationCoordinate2D, to: CLLocationCoordinate2D) async -> TimeInterval? {
+    static func travelTime(from: CLLocationCoordinate2D, to: CLLocationCoordinate2D) async -> TimeInterval? {
         let distance = CLLocation(latitude: from.latitude, longitude: from.longitude)
             .distance(from: CLLocation(latitude: to.latitude, longitude: to.longitude))
         let types: [MKDirectionsTransportType] = distance < 1500 ? [.walking] : [.transit, .automobile]
@@ -743,6 +758,10 @@ struct NextStopShortcuts: AppShortcutsProvider {
                               "Mon train est-il en retard \(.applicationName)",
                               "Quel est mon retard sur \(.applicationName)"],
                     shortTitle: "Retard", systemImageName: "clock.badge.exclamationmark")
+        AppShortcut(intent: OnBoardIntent(),
+                    phrases: ["Je suis à bord \(.applicationName)",
+                              "Je monte dans le train \(.applicationName)"],
+                    shortTitle: "Je suis à bord", systemImageName: "tram.fill")
     }
 }
 

@@ -220,6 +220,15 @@ struct AccountView: View {
                     NavigationLink { TripJournalView() } label: {
                         Label("Journal de mes trajets", systemImage: "book.closed")
                     }
+                    NavigationLink { Journey3DView() } label: {
+                        Label("Mes voyages en 3D", systemImage: "globe.europe.africa")
+                    }
+                    NavigationLink { BadgesView() } label: {
+                        Label("Badges et CO₂ évité", systemImage: "rosette")
+                    }
+                    NavigationLink { FollowedTrainsView() } label: {
+                        Label("Suivre le train d’un proche", systemImage: "person.2.wave.2")
+                    }
                     NavigationLink { TravelStatsView() } label: {
                         Label("Mes statistiques de voyage", systemImage: "chart.bar.xaxis")
                     }
