@@ -47,6 +47,8 @@ struct TrainActivityAttributes: ActivityAttributes {
         var coachPosition: String? = nil
         /// Speed read from the train's Wi-Fi portal (km/h), only on board.
         var speedKmh: Int? = nil
+        /// Platform at the next stop (station's live board).
+        var nextStopPlatform: String? = nil
         /// Real departure (timetable + delay at the traveller's origin).
         var realDeparture: Date { departure.addingTimeInterval(Double(departureDelayMinutes) * 60) }
     }

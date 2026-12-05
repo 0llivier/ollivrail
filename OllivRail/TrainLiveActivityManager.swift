@@ -133,6 +133,7 @@ import UserNotifications
             delayMinutes: 0, nextStop: nil, nextStopTime: nil, status: nil, cancelled: false)
         await enrich(&state, ticket: ticket, now: now)
         await mergeOnboard(&state, ticket: ticket, now: now)
+        await fillNextStopPlatform(&state, ticket: ticket)
         await TripAlerts.process(ticket: ticket, state: state, label: label(for: ticket))
         DelayHistory.record(ticket: ticket, state: state, now: now)
         await WakeAlarm.follow(ticket: ticket, state: state)
@@ -192,6 +193,29 @@ import UserNotifications
         }
     }
 
+    private static var schedules: [String: TrainSchedule] = [:]
+    /// Platforms already found, per ticket and station (boards are not re-read each minute).
+    private static var stopPlatforms: [String: String] = [:]
+
+    /// Platform at the next stop, from that station's live board (arrival line first).
+    private static func fillNextStopPlatform(_ state: inout TrainActivityAttributes.ContentState, ticket: Ticket) async {
+        guard let name = state.nextStop else { return }
+        let key = name.searchKey
+        if key.contains(ticket.destination.searchKey) || ticket.destination.searchKey.contains(key), let voie = state.arrivalPlatform {
+            state.nextStopPlatform = voie; return
+        }
+        let cacheKey = ticket.id + "|" + key
+        if let voie = stopPlatforms[cacheKey] { state.nextStopPlatform = voie; return }
+        guard let stop = schedules[ticket.id]?.stops.first(where: { $0.name.searchKey.contains(key) || key.contains($0.name.searchKey) }),
+              !stop.code.isEmpty,
+              let board = try? await LiveRailService.board(stationCode: stop.code, date: ticket.departureDate) else { return }
+        let matches = board.trains.filter { $0.trainNo == ticket.trainNumber && $0.voie?.value.isEmpty == false }
+        if let voie = (matches.first { $0.isDeparture == false } ?? matches.first)?.voie?.value {
+            stopPlatforms[cacheKey] = voie
+            state.nextStopPlatform = voie
+        }
+    }
+
     private static var shownPlatforms: [String: String] = [:]
     private static func hhmm(_ date: Date) -> String {
         let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR")
@@ -225,6 +249,7 @@ import UserNotifications
             }
         }
         if let schedule = try? await RailAPI.train(ticket.trainNumber, date: day) {
+            schedules[ticket.id] = schedule
             let stops = schedule.stops.compactMap { stop -> (String, Date)? in
                 guard let time = parsedDate(stop.arrivalTime ?? stop.departureTime) else { return nil }
                 return (stop.name, time)
