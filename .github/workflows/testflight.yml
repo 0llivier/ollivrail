@@ -12,28 +12,10 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  # Première fois seulement : déballe bootstrap.tgz dans le dépôt.
-  bootstrap:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - name: Déballer le projet
-        run: |
-          if [ -f bootstrap.tgz ]; then
-            tar -xzf bootstrap.tgz
-            git rm -q bootstrap.tgz
-            git config user.name "github-actions[bot]"
-            git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
-            git add -A
-            git commit -m "Import du projet OllivRail"
-            git push
-          fi
-
   build:
-    needs: bootstrap
     runs-on: xcode-27
     timeout-minutes: 45
     env:
@@ -79,18 +61,16 @@ jobs:
           sed -i '' -E "s/CURRENT_PROJECT_VERSION = [0-9]+/CURRENT_PROJECT_VERSION = ${BUILD}/g" "$PROJECT/project.pbxproj"
           echo "Build $BUILD"
 
-      - name: Archive (signature automatique via la clé API)
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      # Archive signée « ad hoc » (entitlements conservés) : aucun certificat
+      # de développement n'est créé à chaque compilation. La vraie signature
+      # (distribution, gérée par Apple) est faite à l'export.
+      - name: Archive
         run: |
           xcodebuild archive \
             -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
             -destination 'generic/platform=iOS' -archivePath build/OllivRail.xcarchive \
-            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath ~/private_keys/AuthKey_${ASC_KEY_ID}.p8 \
-            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- \
+            PROVISIONING_PROFILE_SPECIFIER= PROVISIONING_PROFILE= AD_HOC_CODE_SIGNING_ALLOWED=YES
 
       - name: Export et envoi sur TestFlight
         env:
