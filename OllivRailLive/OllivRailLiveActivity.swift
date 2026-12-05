@@ -180,6 +180,13 @@ private struct NextStopBlock: View {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(hhmm(time)).font(compact ? .title3.bold() : .system(size: 30, weight: .bold)).monospacedDigit()
                 Text("\(minutes) min").font(compact ? .caption : .subheadline).foregroundStyle(.white.opacity(0.75)).monospacedDigit()
+                if let voie = state.nextStopPlatform {
+                    Text("Voie \(voie)").font((compact ? Font.caption : Font.subheadline).weight(.bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(gold, in: RoundedRectangle(cornerRadius: 6))
+                        .fixedSize()
+                }
             }
         }
     }
