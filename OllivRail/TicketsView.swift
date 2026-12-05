@@ -966,6 +966,11 @@ struct TicketStopsTimeline: View {
 
 struct TrainComposition: Decodable {
     struct Info: Decodable { let description: String? }
+    struct Header: Decodable {
+        struct Icon: Decodable { let iconName: String? }
+        let iconId: Icon?
+        let label: String?
+    }
     struct Car: Decodable {
         let number: String?
         let genericCarType: String?
@@ -976,6 +981,7 @@ struct TrainComposition: Decodable {
         let cars: [Car]?
         let lengthInCm: Double?
     }
+    let vehiclesInformationHeader: Header?
     let departurePositionInformation: Info?
     let arrivalPositionInformation: Info?
     let vehiclesComposition: [Vehicle]?
@@ -1018,9 +1024,22 @@ enum TrainCompositionStore {
         return keys.values.compactMap { e -> Request? in
             guard let train = e["train"], let date = e["date"], let dep = Double(e["departure"] ?? ""),
                   dep > now - 3 * 3600, dep < now + 10 * 86_400 else { return nil }
-            if let saved = stored[train + "|" + date]?["at"] as? Double, now - saved < 3 * 3600 { return nil }
+            if let saved = stored[train + "|" + date]?["at"] as? Double, now - saved < maxAge(departure: dep, now: now) { return nil }
             return Request(train: train, date: date, origin: e["origin"], destination: e["destination"])
         }.sorted { $0.date < $1.date }.prefix(8).map { $0 }
+    }
+    /// SNCF fixes the direction of the rame on the day of travel: refresh
+    /// every 15 min close to departure, hourly that day, every 6 h before.
+    static func maxAge(departure: Double, now: Double = Date().timeIntervalSince1970) -> Double {
+        let until = departure - now
+        if until < 6 * 3600 { return 15 * 60 }
+        if until < 24 * 3600 { return 3600 }
+        return 6 * 3600
+    }
+    static func isStale(train: String, departure: Date) -> Bool {
+        let all = UserDefaults.standard.dictionary(forKey: dataKey) as? [String: [String: Any]] ?? [:]
+        guard let at = all[train + "|" + railServiceDate(departure)]?["at"] as? Double else { return true }
+        return Date().timeIntervalSince1970 - at > maxAge(departure: departure.timeIntervalSince1970)
     }
     static func saveKeysIfMissing(train: String, departure: Date) {
         let all = UserDefaults.standard.dictionary(forKey: keysKey) as? [String: [String: String]] ?? [:]
@@ -1077,7 +1096,8 @@ struct TrainCompositionCard: View {
             if let composition, let vehicles = composition.vehiclesComposition, !vehicles.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Label("Sens de circulation", systemImage: "chevron.left.2").font(.caption).foregroundStyle(.secondary)
+                        Label(composition.vehiclesInformationHeader?.label ?? "Sens de circulation",
+                              systemImage: directionSymbol(composition)).font(.caption).foregroundStyle(.secondary)
                         Spacer()
                     }
                     ScrollViewReader { _ in
@@ -1110,7 +1130,8 @@ struct TrainCompositionCard: View {
         }
         .onAppear {
             composition = TrainCompositionStore.composition(train: ticket.trainNumber, departure: ticket.departureDate)
-            guard composition == nil, ticket.arrivalDate > Date().addingTimeInterval(-3600) else { return }
+            guard composition == nil || TrainCompositionStore.isStale(train: ticket.trainNumber, departure: ticket.departureDate),
+                  ticket.arrivalDate > Date().addingTimeInterval(-3600) else { return }
             TrainCompositionStore.saveKeysIfMissing(train: ticket.trainNumber, departure: ticket.departureDate)
             // Ask SNCF Connect (signed-in official page) for this train's composition.
             let session = store.accountSync.session(for: .sncfConnect)
@@ -1122,6 +1143,11 @@ struct TrainCompositionCard: View {
         .onReceive(NotificationCenter.default.publisher(for: .trainCompositionUpdated)) { _ in
             composition = TrainCompositionStore.composition(train: ticket.trainNumber, departure: ticket.departureDate)
         }
+    }
+    /// Arrow given by SNCF Connect itself (double_arrow_left / _right).
+    private func directionSymbol(_ composition: TrainComposition) -> String {
+        let icon = composition.vehiclesInformationHeader?.iconId?.iconName?.lowercased() ?? ""
+        return icon.contains("right") ? "chevron.right.2" : "chevron.left.2"
     }
     static func pictureURL(_ raw: String?) -> URL? {
         guard var raw = raw?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
