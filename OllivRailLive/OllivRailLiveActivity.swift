@@ -9,6 +9,7 @@ struct OllivRailLiveBundle: WidgetBundle {
         TrainLiveActivity()
         NextTrainWidget()
         TicketControl()
+        ClubCardControl()
     }
 }
 
@@ -456,8 +457,12 @@ struct NextTrainProvider: TimelineProvider {
         var dates = [now]
         if let train {
             let dep = train.departure.addingTimeInterval(Double(train.delayMinutes) * 60)
-            let arr = train.arrival.addingTimeInterval(Double(train.delayMinutes) * 60)
+            let arr = train.arrival.addingTimeInterval(Double(train.arrivalDelay ?? train.delayMinutes) * 60)
             dates += [dep, arr].filter { $0 > now }
+            // On board: refresh the progress every 5 minutes.
+            var t = max(now, dep).addingTimeInterval(300)
+            while t < arr && dates.count < 60 { dates.append(t); t = t.addingTimeInterval(300) }
+            dates.sort()
         }
         let entries = dates.map { NextTrainEntry(date: $0, train: train) }
         completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(15 * 60))))
@@ -553,13 +558,28 @@ struct NextTrainWidgetView: View {
                         Text("+\(t.delayMinutes) min").font(.caption2.weight(.bold)).foregroundStyle(.orange)
                     }
                 }
-                Text(onBoard ? hhmm(t.arrival.addingTimeInterval(Double(t.delayMinutes) * 60)) : hhmm(realDep))
+                Text(onBoard ? hhmm(t.arrival.addingTimeInterval(Double(t.arrivalDelay ?? t.delayMinutes) * 60)) : hhmm(realDep))
                     .font(.system(size: family == .systemSmall ? 34 : 38, weight: .semibold, design: .rounded))
                     .monospacedDigit().foregroundStyle(t.cancelled ? .red : ivory)
                     .strikethrough(t.cancelled)
                 Text(onBoard ? "Arrivée · " + short(t.destination) : short(t.origin) + " → " + short(t.destination))
                     .font(.caption.weight(.medium)).foregroundStyle(ivory.opacity(0.85)).lineLimit(family == .systemSmall ? 2 : 1)
                 Spacer(minLength: 0)
+                if onBoard && !t.cancelled {
+                    let arr = t.arrival.addingTimeInterval(Double(t.arrivalDelay ?? t.delayMinutes) * 60)
+                    let ratio = min(1, max(0, entry.date.timeIntervalSince(realDep) / max(60, arr.timeIntervalSince(realDep))))
+                    if let stop = t.nextStop, family != .systemSmall {
+                        HStack(spacing: 4) {
+                            Text(short(stop) + (t.nextStopTime.map { " · " + hhmm($0) } ?? ""))
+                                .font(.caption2).foregroundStyle(ivory.opacity(0.85)).lineLimit(1)
+                            if let voie = t.nextStopPlatform { pill("Voie", voie) }
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        ProgressView(value: ratio).tint(gold)
+                        Text("\(Int((ratio * 100).rounded())) %").font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(gold)
+                    }
+                }
                 HStack(spacing: 6) {
                     if !onBoard { pill("Voie", t.platform ?? "–") }
                     if !t.coach.isEmpty { pill("Voit.", t.coach) }
@@ -598,5 +618,20 @@ struct TicketControl: ControlWidget {
         }
         .displayName("Mon billet")
         .description("Ouvre le billet du prochain train en plein écran.")
+    }
+}
+
+
+// MARK: - Centre de contrôle : « Ma carte Le Club »
+
+struct ClubCardControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "NextStopClubCardControl") {
+            ControlWidgetButton(action: OpenURLIntent(URL(string: "ollivrail://card")!)) {
+                Label("Carte Le Club", systemImage: "person.crop.square.filled.and.at.rectangle")
+            }
+        }
+        .displayName("Carte Le Club")
+        .description("Affiche le code de ta carte Grand Voyageur Le Club en plein écran.")
     }
 }
