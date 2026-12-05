@@ -158,6 +158,8 @@ struct TicketDetail: View {
     @AppStorage("ollivrail.ticketDrawerOpen") private var drawerOpen = true
     @Environment(\.scenePhase) private var detailScenePhase
     @State private var schedule: TrainSchedule?
+    @State private var liveDepDelay = 0
+    @State private var liveArrDelay = 0
     private var resolvedTicket: Ticket { store.syncStore.metadata(forTicketID: ticket.id)?.ticket ?? ticket }
     private var barcode: UIImage? {
         let ticket = resolvedTicket
@@ -197,14 +199,30 @@ struct TicketDetail: View {
                     if BoardingCountdown.isVisible(for: ticket) { BoardingCountdown(ticket: ticket) }
                     HStack(alignment: .top) {
                         VStack(spacing: 8) {
-                            Text(hour(ticket.departureDate)).font(.system(size: 30, weight: .medium)).monospacedDigit()
+                            Text(hour(ticket.departureDate.addingTimeInterval(Double(liveDepDelay) * 60)))
+                                .font(.system(size: 30, weight: .medium)).monospacedDigit()
+                                .foregroundStyle(liveDepDelay > 0 ? Color.orange : RailTheme.ink)
+                            if liveDepDelay > 0 { delayLine(liveDepDelay, planned: ticket.departureDate) }
                             Text(ticket.origin).font(.subheadline)
                         }.frame(maxWidth: .infinity)
                         VStack(spacing: 8) {
-                            Text(hour(ticket.arrivalDate)).font(.system(size: 30, weight: .medium)).monospacedDigit()
+                            Text(hour(ticket.arrivalDate.addingTimeInterval(Double(liveArrDelay) * 60)))
+                                .font(.system(size: 30, weight: .medium)).monospacedDigit()
+                                .foregroundStyle(liveArrDelay > 0 ? Color.orange : RailTheme.ink)
+                            if liveArrDelay > 0 { delayLine(liveArrDelay, planned: ticket.arrivalDate) }
                             Text(ticket.destination).font(.subheadline)
                         }.frame(maxWidth: .infinity)
                     }.multilineTextAlignment(.center).padding(.vertical, 12)
+                    .task(id: ticket.id) {
+                        let now = Date().timeIntervalSince1970
+                        guard ticket.arrival >= now - 6 * 3600, ticket.departure <= now + 24 * 3600 else { return }
+                        while !Task.isCancelled {
+                            let state = await TrainLiveActivityManager.liveState(for: ticket)
+                            liveDepDelay = max(0, state.departureDelayMinutes)
+                            liveArrDelay = max(0, state.delayMinutes)
+                            try? await Task.sleep(for: .seconds(60))
+                        }
+                    }
                     Button {
                         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { drawerOpen.toggle(); revealCode = false }
                     } label: {
@@ -348,6 +366,16 @@ struct TicketDetail: View {
         .presentationDragIndicator(.visible)
         .presentationCornerRadius(28)
         .presentationBackground(RailTheme.background)
+    }
+}
+
+extension TicketDetail {
+    /// « +20 min · prévu 20:18 », planned time struck through.
+    func delayLine(_ minutes: Int, planned: Date) -> some View {
+        HStack(spacing: 4) {
+            Text("+\(minutes) min").font(.caption.bold()).foregroundStyle(.orange)
+            Text(hour(planned)).font(.caption).strikethrough().foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -898,6 +926,7 @@ struct TicketStopsTimeline: View {
     let schedule: TrainSchedule
     let ticket: Ticket
     @State private var platforms: [String: String] = [:]
+    @State private var delays: [String: (arr: Double, dep: Double)] = [:]
     private let accent = Color(red: 0.95, green: 0.82, blue: 0.52)
     var body: some View {
         let stops = schedule.stops
@@ -926,9 +955,10 @@ struct TicketStopsTimeline: View {
                         }
                     }
                     Spacer(minLength: 8)
+                    let late = delays[stop.name.searchKey]
                     Group {
-                        Text(arrival.map(hour) ?? "—").frame(width: 52)
-                        Text(departure.map(hour) ?? "—").frame(width: 52)
+                        timeCell(arrival, late?.arr ?? 0)
+                        timeCell(departure, late?.dep ?? 0)
                     }
                     .font(.subheadline.weight(isEnd || endpoint ? .semibold : .regular)).monospacedDigit()
                 }
@@ -944,7 +974,37 @@ struct TicketStopsTimeline: View {
                 TrainCompositionStore.updateStations(train: ticket.trainNumber, departure: ticket.departureDate,
                                                      origin: stops[range.lowerBound].code, destination: stops[range.upperBound].code)
             }
-            platforms = await Self.loadPlatforms(train: ticket.trainNumber, date: ticket.departureDate, codes: stops.map(\.code)) }
+            async let live = Self.loadDelays(train: ticket.trainNumber, date: ticket.departureDate)
+            platforms = await Self.loadPlatforms(train: ticket.trainNumber, date: ticket.departureDate, codes: stops.map(\.code))
+            delays = await live
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                delays = await Self.loadDelays(train: ticket.trainNumber, date: ticket.departureDate)
+            }
+        }
+    }
+    @ViewBuilder private func timeCell(_ date: Date?, _ late: Double) -> some View {
+        if let date, late >= 1 {
+            VStack(spacing: 1) {
+                Text(hour(date.addingTimeInterval(late * 60))).foregroundStyle(.orange)
+                Text(hour(date)).font(.caption2).strikethrough().foregroundStyle(.secondary)
+            }.frame(width: 52)
+        } else {
+            Text(date.map(hour) ?? "—").frame(width: 52)
+        }
+    }
+    /// Arrival and departure delays per stop (minutes), from SNCF's real-time feed.
+    static func loadDelays(train: String, date: Date) async -> [String: (arr: Double, dep: Double)] {
+        guard let live = try? await LiveRailService.trainDisruptions(number: train, date: date) else { return [:] }
+        var result: [String: (arr: Double, dep: Double)] = [:]
+        for event in live.disruptions {
+            for stop in event.impactedStops ?? [] {
+                let key = stop.label.searchKey
+                let old = result[key] ?? (0, 0)
+                result[key] = (max(old.arr, stop.arrivalDelayMin ?? 0), max(old.dep, stop.departureDelayMin ?? 0))
+            }
+        }
+        return result
     }
     private func hour(_ date: Date) -> String {
         var style = Date.FormatStyle(date: .omitted, time: .shortened)
@@ -1119,7 +1179,13 @@ enum TrainCompositionStore {
             else if let t = v as? String, !t.isEmpty, t.count < 60, !services.contains(t) { services.append(t) }
         }
         collect(root["onBoardServices"])
-        services = services.filter { !$0.hasPrefix("http") && $0.range(of: "^[a-z_]+$", options: .regularExpression) == nil }
+        services = services
+            .map { $0.replacingOccurrences(of: ": UNKNOWN", with: "") }
+            .filter { s in
+                let l = s.lowercased()
+                return !s.hasPrefix("http") && s.range(of: "^[A-Za-z_]+$", options: .regularExpression) == nil
+                    && !l.hasPrefix("services à bord") && l != "services" && !l.contains("unknown")
+            }
         var coaches: [String] = []
         for vehicle in (root["vehiclesComposition"] as? [[String: Any]]) ?? [] {
             for car in (vehicle["cars"] as? [[String: Any]]) ?? [] {
