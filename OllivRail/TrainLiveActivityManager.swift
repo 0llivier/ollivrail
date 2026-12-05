@@ -94,7 +94,9 @@ import UserNotifications
         TripBackgroundKeeper.shared.update(active: !candidates.isEmpty)
         scheduleBackgroundRefresh()
         for ticket in candidates { await show(ticket, now: now) }
-        await ConnectionWatch.check(tickets, now: now)
+        if !OllivRailServer.handlesAlerts { await ConnectionWatch.check(tickets, now: now) }
+        await TrafficWatch.check(tickets, now: now)
+        MonthlyRecap.sendIfDue(now: now)
         await updateWidget(tickets, now: now)
         await LeaveReminder.update(tickets, now: now)
         await BookingReminder.check(tickets, now: now)
@@ -201,6 +203,9 @@ import UserNotifications
         await portal.poll()
         guard portal.provider != nil, let updated = portal.updatedAt, now.timeIntervalSince(updated) < 180 else { return }
         state.speedKmh = portal.speedKmh
+        if let lat = portal.latitude, let lon = portal.longitude {
+            OllivRailServer.sendPosition(tripID: ticket.id, lat: lat, lon: lon, speed: portal.speedKmh)
+        }
         if let delay = portal.delayMinutes, delay >= 0 { state.delayMinutes = delay }
         if let next = portal.nextStop {
             state.nextStop = next.name
@@ -725,6 +730,16 @@ struct NextStopShortcuts: AppShortcutsProvider {
                               "Prochain train \(.applicationName)",
                               "Quel est mon prochain train sur \(.applicationName)"],
                     shortTitle: "Prochain train", systemImageName: "tram.fill")
+        AppShortcut(intent: PlatformIntent(),
+                    phrases: ["Quelle voie pour mon train \(.applicationName)",
+                              "Voie de mon train \(.applicationName)",
+                              "À quelle voie est mon train sur \(.applicationName)"],
+                    shortTitle: "Voie", systemImageName: "signpost.right")
+        AppShortcut(intent: DelayIntent(),
+                    phrases: ["Retard de mon train \(.applicationName)",
+                              "Mon train est-il en retard \(.applicationName)",
+                              "Quel est mon retard sur \(.applicationName)"],
+                    shortTitle: "Retard", systemImageName: "clock.badge.exclamationmark")
     }
 }
 
@@ -931,6 +946,7 @@ struct NextStopAlarmData: AlarmMetadata {}
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop.summary." + ticket.id, content: content, trigger: nil))
 
         if state.delayMinutes >= 30 { scheduleG30Reminders(ticket: ticket, delay: state.delayMinutes) }
+        TripJournal.save(ticket: ticket, state: state, km: distanceKm(ticket: ticket, schedule: stops), onboard: onboard)
     }
 
     /// Rail distance from the timetable's stop coordinates (×1.1 for curves).
@@ -1016,5 +1032,140 @@ struct NextStopAlarmData: AlarmMetadata {}
         let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR")
         f.timeZone = TimeZone(identifier: "Europe/Paris"); f.dateFormat = "HH:mm"
         return f.string(from: date)
+    }
+}
+
+
+// MARK: - Journal de mes trajets
+
+/// One finished trip: times, distance, delay, speed curve and track from the train's Wi-Fi.
+struct JournalEntry: Codable, Identifiable {
+    var id: String
+    var train: String
+    var origin: String
+    var destination: String
+    var departure: Date
+    var minutes: Int
+    var km: Int?
+    var delay: Int
+    var maxSpeed: Int?
+    var dataMB: Double?
+    var speeds: [[Double]]      // [time, km/h]
+    var track: [[Double]]       // [lat, lon, time]
+}
+
+@MainActor enum TripJournal {
+    private static var url: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("nextstop-journal.json")
+    }
+    static func all() -> [JournalEntry] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return ((try? JSONDecoder().decode([JournalEntry].self, from: data)) ?? []).sorted { $0.departure > $1.departure }
+    }
+    static func save(ticket: Ticket, state: TrainActivityAttributes.ContentState, km: Int?, onboard: OnboardStats.Entry?) {
+        let portal = OnboardPortal.shared
+        let mine = portal.recordedTrain == ticket.trainNumber
+        let start = state.realDeparture
+        let end = state.arrival.addingTimeInterval(Double(state.delayMinutes) * 60)
+        let entry = JournalEntry(
+            id: ticket.id, train: ticket.trainNumber, origin: ticket.origin, destination: ticket.destination,
+            departure: start, minutes: max(0, Int(end.timeIntervalSince(start) / 60)), km: km, delay: state.delayMinutes,
+            maxSpeed: onboard?.maxSpeed, dataMB: onboard?.dataMB,
+            speeds: mine ? portal.speedSamples.map { [$0.date.timeIntervalSince1970, Double($0.kmh)] } : [],
+            track: mine ? portal.track : [])
+        var list = all().filter { $0.id != entry.id }
+        list.insert(entry, at: 0)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(Array(list.prefix(300))) { try? data.write(to: url, options: .atomic) }
+    }
+}
+
+// MARK: - Grèves et travaux annoncés
+
+@MainActor enum TrafficWatch {
+    private static let key = "nextstop.trafficAlerts"
+    private static var lastCheck = Date.distantPast
+    /// Trips in the next 36 h: a notification for each strike or works item naming them (once each).
+    static func check(_ tickets: [Ticket], now: Date) async {
+        guard now.timeIntervalSince(lastCheck) > 1800 else { return }
+        lastCheck = now
+        var sent = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+        let soon = tickets.filter { $0.departure > now.timeIntervalSince1970 && $0.departure < now.timeIntervalSince1970 + 36 * 3600 }
+        for ticket in soon {
+            let items = await SNCFTrafficInfo.announced(for: [ticket.origin, ticket.destination], on: ticket.departureDate)
+            for item in items.prefix(2) {
+                let id = ticket.id + "|" + item.id
+                guard sent.insert(id).inserted else { continue }
+                let content = UNMutableNotificationContent()
+                content.title = (item.isWorks ? "🚧 Travaux" : "⚠️ Perturbation annoncée") + " · train \(ticket.trainNumber)"
+                content.body = item.title + (item.text.isEmpty ? "" : " — " + String(item.text.prefix(160)))
+                content.userInfo = ["ticketID": ticket.id]
+                content.categoryIdentifier = "NEXTSTOP_TRIP"
+                try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop.traffic." + id, content: content, trigger: nil))
+            }
+        }
+        UserDefaults.standard.set(Array(sent.suffix(300)), forKey: key)
+    }
+}
+
+// MARK: - Récapitulatif du mois
+
+@MainActor enum MonthlyRecap {
+    private static let key = "nextstop.monthlyRecap"
+    /// From the 1st of the month, once: trips, km, delay and G30 of the previous month.
+    static func sendIfDue(now: Date) {
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: "Europe/Paris")!
+        guard let previous = cal.date(byAdding: .month, value: -1, to: now) else { return }
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM"; f.timeZone = cal.timeZone
+        let month = f.string(from: previous)
+        guard UserDefaults.standard.string(forKey: key) != month else { return }
+        UserDefaults.standard.set(month, forKey: key)
+        let entries = DelayHistory.all().filter { $0.date.hasPrefix(month) }
+        guard !entries.isEmpty else { return }
+        let journal = TripJournal.all().filter { f.string(from: $0.departure) == month }
+        let km = journal.compactMap(\.km).reduce(0, +)
+        let late = entries.map(\.arrivalDelay).reduce(0, +)
+        let g30 = entries.filter { $0.arrivalDelay >= 30 && !$0.cancelled }.count
+        let name = DateFormatter(); name.locale = Locale(identifier: "fr_FR"); name.dateFormat = "LLLL"; name.timeZone = cal.timeZone
+        var parts = ["\(entries.count) trajet\(entries.count > 1 ? "s" : "")"]
+        if km > 0 { parts.append("≈ \(km) km") }
+        parts.append(late > 0 ? "\(late) min de retard cumulé" : "aucun retard")
+        if g30 > 0 { parts.append("\(g30) G30 à réclamer") }
+        let content = UNMutableNotificationContent()
+        content.title = "Ton mois de \(name.string(from: previous)) en train"
+        content.body = parts.joined(separator: " · ")
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop.recap." + month, content: content, trigger: nil))
+    }
+}
+
+// MARK: - Siri : voie et retard
+
+struct PlatformIntent: AppIntent {
+    static var title: LocalizedStringResource = "Voie de mon train"
+    static var description = IntentDescription("La voie de départ de votre prochain train, ou celle du prochain arrêt à bord.")
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard let t = NextTrainSnapshot.load(), t.arrival > Date() else {
+            return .result(dialog: IntentDialog(stringLiteral: "Aucun train n’est prévu pour le moment."))
+        }
+        let onBoard = Date() >= t.departure.addingTimeInterval(Double(t.delayMinutes) * 60)
+        if onBoard, let stop = t.nextStop {
+            return .result(dialog: IntentDialog(stringLiteral: t.nextStopPlatform.map { "Prochain arrêt \(stop), voie \($0)." }
+                ?? "Prochain arrêt \(stop). La voie n’est pas encore affichée."))
+        }
+        return .result(dialog: IntentDialog(stringLiteral: t.platform.map { "\(t.trainLabel) part de la voie \($0)." }
+            ?? "La voie de \(t.trainLabel) n’est pas encore affichée."))
+    }
+}
+
+struct DelayIntent: AppIntent {
+    static var title: LocalizedStringResource = "Retard de mon train"
+    static var description = IntentDescription("Le retard actuel de votre prochain train.")
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard let t = NextTrainSnapshot.load(), t.arrival > Date() else {
+            return .result(dialog: IntentDialog(stringLiteral: "Aucun train n’est prévu pour le moment."))
+        }
+        if t.cancelled { return .result(dialog: IntentDialog(stringLiteral: "\(t.trainLabel) est supprimé.")) }
+        let delay = max(t.delayMinutes, t.arrivalDelay ?? 0)
+        return .result(dialog: IntentDialog(stringLiteral: delay > 0 ? "\(t.trainLabel) a \(delay) minutes de retard." : "\(t.trainLabel) est à l’heure."))
     }
 }

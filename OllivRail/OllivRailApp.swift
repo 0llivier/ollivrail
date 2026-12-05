@@ -217,6 +217,9 @@ struct AccountView: View {
                     }
                 }
                 Section {
+                    NavigationLink { TripJournalView() } label: {
+                        Label("Journal de mes trajets", systemImage: "book.closed")
+                    }
                     NavigationLink { TravelStatsView() } label: {
                         Label("Mes statistiques de voyage", systemImage: "chart.bar.xaxis")
                     }

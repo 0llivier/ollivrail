@@ -16,6 +16,7 @@ struct OnWayWorkspace: View {
     @State private var showFullMap = false
     @State private var showHistory = false
     @State private var selectedTicket: Ticket?
+    @State private var showNight = false
     @State private var schedule: TrainSchedule?
     @State private var scheduleError: String?
     @State private var scheduleTicketID: String?
@@ -86,6 +87,9 @@ struct OnWayWorkspace: View {
                     }
                     squareButton("clock.arrow.circlepath") { showHistory = true }
                         .accessibilityLabel("Historique des trajets")
+                    squareButton("moon.fill") { showNight = true }
+                        .disabled(currentTicket == nil).opacity(currentTicket == nil ? 0.4 : 1)
+                        .accessibilityLabel("Mode nuit à bord")
                     squareButton("qrcode") { selectedTicket = currentTicket }
                         .disabled(currentTicket == nil).opacity(currentTicket == nil ? 0.4 : 1)
                         .accessibilityLabel("Billet du trajet")
@@ -143,6 +147,9 @@ struct OnWayWorkspace: View {
             }
         }
         .sheet(item: $selectedTicket) { TicketDetail(ticket: $0) }
+        .fullScreenCover(isPresented: $showNight) {
+            if let ticket = currentTicket { NightBoardView(ticket: ticket) }
+        }
         .fullScreenCover(isPresented: $showFullMap) {
             ZStack(alignment: .topTrailing) {
                 liveMap.ignoresSafeArea(edges: .bottom)

@@ -167,6 +167,7 @@ struct LoyaltyCardsView: View {
                         .overlay(RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.14)))
                 }.buttonStyle(.plain)
                     .accessibilityLabel("Afficher ma carte Grand Voyageur Le Club")
+                ClubPointsCard()
 
             } else {
                 VStack(spacing: 12) {
@@ -387,12 +388,23 @@ struct AddClubCardToWallet: View {
         guard let token = OllivRailServer.deviceToken else { error = "Serveur NextStop non configuré."; return }
         guard let data = await OllivRailServer.clubPass([
             "deviceToken": token, "name": card.name, "number": card.membershipNumber ?? "",
-            "programTitle": card.programTitle, "barcodeMessage": code.message, "barcodeFormat": code.format]) else {
+            "programTitle": card.programTitle, "barcodeMessage": code.message, "barcodeFormat": code.format]
+            .merging(Self.pointsFields(), uniquingKeysWith: { a, _ in a })) else {
             error = "Le serveur n’a pas pu créer la carte. Réessaie plus tard."
             return
         }
         guard let made = try? PKPass(data: data) else { error = "La carte reçue n’est pas valide."; return }
         pass = made; presenting = true
+    }
+
+    /// Le Club points read from the TGV INOUI space, shown on the back of the Wallet card.
+    static func pointsFields() -> [String: Any] {
+        guard let i = ClubPoints.shared.info else { return [:] }
+        var out: [String: Any] = ["pointsPrime": i.prime]
+        if let s = i.status { out["pointsStatus"] = s }
+        if let n = i.statusName { out["status"] = n }
+        if let u = i.until { out["statusUntil"] = u }
+        return out
     }
 
     /// Exact payload and symbology of the card's barcode, or nil.

@@ -1,6 +1,10 @@
 import Foundation
 import SwiftUI
 import UserNotifications
+import MapKit
+import Charts
+import WebKit
+import PassKit
 
 // Verified public contracts of an external timetable provider; no account cookies are used.
 enum LiveRailService {
@@ -337,18 +341,35 @@ enum SNCFTrafficInfo {
     }
 
     private static var cache: [String: (Date, [Item])] = [:]
-    private static func fetch(_ axis: String) async -> [Item] {
-        if let (at, items) = cache[axis], Date().timeIntervalSince(at) < 300 { return items }
-        let now = ISO8601DateFormatter.fractional.string(from: Date())
+    private static func fetch(_ axis: String, at day: Date? = nil) async -> [Item] {
+        let key = axis + (day.map { "|" + String(Int($0.timeIntervalSince1970 / 3600)) } ?? "")
+        if let (at, items) = cache[key], Date().timeIntervalSince(at) < 300 { return items }
+        let now = ISO8601DateFormatter.fractional.string(from: day ?? Date())
         var c = URLComponents(string: "https://www.sncf-voyageurs.com/api/bff/informations/")!
         c.queryItems = [.init(name: "perimetreAffichage", value: axis), .init(name: "language", value: "fr"),
                         .init(name: "startDateRange", value: now), .init(name: "endDateRange", value: now)]
         guard let url = c.url, let (data, response) = try? await URLSession.shared.data(from: url),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let r = try? JSONDecoder().decode(Response.self, from: data) else { return cache[axis]?.1 ?? [] }
+              let r = try? JSONDecoder().decode(Response.self, from: data) else { return cache[key]?.1 ?? [] }
         let items = (r.perturbation ?? []) + (r.retard ?? []) + (r.travaux ?? []) + (r.information ?? [])
-        cache[axis] = (Date(), items)
+        cache[key] = (Date(), items)
         return items
+    }
+
+    /// Announced strikes or works concerning a trip, on its own date: only items
+    /// naming one of its stations, or a strike (« grève », « mouvement social »).
+    static func announced(for stations: [String], on day: Date) async -> [Item] {
+        var all: [Item] = []
+        for axis in axes(for: stations) { all += await fetch(axis, at: day) }
+        let names = stations.map(fold).flatMap { n -> [String] in
+            [n] + n.split(whereSeparator: { " -".contains($0) }).map(String.init).filter { $0.count >= 5 }
+        }
+        var seen = Set<String>()
+        return all.filter { seen.insert($0.title).inserted }.filter { item in
+            let hay = fold(item.title + " " + item.text)
+            let strike = hay.contains("greve") || hay.contains("mouvement social")
+            return strike || names.contains { hay.contains($0) }
+        }
     }
 
     /// Messages for a train: incidents of its axis first (those naming one of
@@ -405,6 +426,8 @@ final class OnboardPortal: ObservableObject {
     @Published private(set) var barStatus: String?
     struct SpeedSample: Identifiable { let id = UUID(); let date: Date; let kmh: Int }
     @Published private(set) var speedSamples: [SpeedSample] = []
+    /// Positions of the trip (one a minute at most), for the trip journal.
+    private(set) var track: [[Double]] = []
 
     private var lastNotifiedReason: String?
 
@@ -424,14 +447,19 @@ final class OnboardPortal: ObservableObject {
     /// Speed curve of the trip and per-train maximum / data, for the end-of-trip summary.
     private func record() {
         guard let speed = speedKmh else { return }
-        if let train = trainNumber, recordedTrain != train { speedSamples = []; recordedTrain = train }
+        if let train = trainNumber, recordedTrain != train { speedSamples = []; track = []; recordedTrain = train }
+        if let lat = latitude, let lon = longitude,
+           track.last.map({ Date().timeIntervalSince1970 - $0[2] > 50 }) ?? true {
+            track.append([lat, lon, Date().timeIntervalSince1970])
+            if track.count > 1500 { track.removeFirst(track.count - 1500) }
+        }
         if speedSamples.last.map({ Date().timeIntervalSince($0.date) > 20 }) ?? true {
             speedSamples.append(SpeedSample(date: Date(), kmh: speed))
             if speedSamples.count > 900 { speedSamples.removeFirst(speedSamples.count - 900) }
         }
         if let train = trainNumber { OnboardStats.update(train: train, speed: speed, dataMB: dataConsumedMB) }
     }
-    private var recordedTrain: String?
+    private(set) var recordedTrain: String?
 
     // MARK: wifi.sncf
 
@@ -864,4 +892,291 @@ enum OnboardStats {
         if let data = try? JSONEncoder().encode(map) { UserDefaults.standard.set(data, forKey: key) }
     }
     static func load(train: String, day: Date) -> Entry? { all()[dayKey(train, day)] }
+}
+
+
+// MARK: - Mode nuit à bord
+
+/// Very dark, minimal board for night trips: next stop, platform, minutes left, arrival.
+/// The screen stays on while it is shown.
+struct NightBoardView: View {
+    let ticket: Ticket
+    @ObservedObject var portal = OnboardPortal.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var state: TrainActivityAttributes.ContentState?
+    private let red = Color(red: 0.85, green: 0.25, blue: 0.2)
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 20)) { context in
+            let s = state
+            let arrival = (s?.arrival ?? ticket.arrivalDate).addingTimeInterval(Double(s?.delayMinutes ?? 0) * 60)
+            let nextName = portal.nextStop?.name ?? s?.nextStop ?? ticket.destination
+            let nextTime = portal.nextStop?.time ?? s?.nextStopTime ?? arrival
+            let minutes = max(0, Int((nextTime.timeIntervalSince(context.date) / 60).rounded(.up)))
+            VStack(spacing: 22) {
+                Spacer()
+                Text("Prochain arrêt").font(.headline).opacity(0.6)
+                Text(nextName).font(.system(size: 40, weight: .semibold)).multilineTextAlignment(.center).minimumScaleFactor(0.5)
+                Text("\(minutes) min").font(.system(size: 88, weight: .bold, design: .rounded)).monospacedDigit()
+                HStack(spacing: 24) {
+                    Text(nextTime.formatted(.dateTime.hour().minute())).monospacedDigit()
+                    if let voie = s?.nextStopPlatform { Text("Voie \(voie)") }
+                }.font(.title2.weight(.semibold))
+                Spacer()
+                HStack {
+                    Text("Arrivée \(arrival.formatted(.dateTime.hour().minute()))").monospacedDigit()
+                    if let d = s?.delayMinutes, d > 0 { Text("+\(d) min") }
+                    Spacer()
+                    if let speed = portal.speedKmh, speed > 0 { Text("\(speed) km/h").monospacedDigit() }
+                }.font(.headline).opacity(0.7)
+            }
+            .foregroundStyle(red)
+            .padding(28)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.black)
+            .onTapGesture(count: 2) { dismiss() }
+            .overlay(alignment: .topTrailing) {
+                Button { dismiss() } label: { Image(systemName: "xmark").font(.headline).padding(14) }
+                    .foregroundStyle(red.opacity(0.6)).padding(8)
+            }
+        }
+        .statusBarHidden()
+        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+        .task(id: ticket.id) {
+            while !Task.isCancelled {
+                state = await TrainLiveActivityManager.liveState(for: ticket)
+                await portal.poll()
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+    }
+}
+
+// MARK: - Journal de mes trajets (vue)
+
+struct TripJournalView: View {
+    @State private var entries: [JournalEntry] = []
+    var body: some View {
+        List {
+            if entries.isEmpty {
+                Text("Tes trajets terminés apparaîtront ici, avec le tracé et la vitesse quand l’iPhone était connecté au Wi-Fi du train.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            ForEach(entries) { e in
+                NavigationLink { TripJournalDetail(entry: e) } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(e.origin) → \(e.destination)").font(.subheadline.weight(.semibold))
+                        HStack(spacing: 8) {
+                            Text(e.departure.formatted(.dateTime.day().month(.abbreviated).year()))
+                            Text("Train \(e.train)")
+                            if e.delay > 0 { Text("+\(e.delay) min").foregroundStyle(.orange) }
+                        }.font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .navigationTitle("Journal de mes trajets")
+        .onAppear { entries = TripJournal.all() }
+    }
+}
+
+struct TripJournalDetail: View {
+    let entry: JournalEntry
+    private let gold = Color(red: 0.90, green: 0.76, blue: 0.48)
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if entry.track.count > 1 {
+                    Map {
+                        MapPolyline(coordinates: entry.track.map { CLLocationCoordinate2D(latitude: $0[0], longitude: $0[1]) })
+                            .stroke(gold, lineWidth: 4)
+                    }
+                    .frame(height: 260).clipShape(RoundedRectangle(cornerRadius: 16))
+                }
+                Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 10) {
+                    GridRow { Text("Départ").foregroundStyle(.secondary); Text(entry.departure.formatted(.dateTime.day().month().hour().minute())) }
+                    GridRow { Text("Durée").foregroundStyle(.secondary); Text(TripProgressCard.duration(Double(entry.minutes) * 60)) }
+                    if let km = entry.km { GridRow { Text("Distance").foregroundStyle(.secondary); Text("≈ \(km) km") } }
+                    GridRow { Text("Retard").foregroundStyle(.secondary); Text(entry.delay > 0 ? "+\(entry.delay) min" : "À l’heure") }
+                    if let top = entry.maxSpeed, top > 0 { GridRow { Text("Vitesse max").foregroundStyle(.secondary); Text("\(top) km/h") } }
+                    if let data = entry.dataMB, data > 0 { GridRow { Text("Wi-Fi").foregroundStyle(.secondary); Text("\(Int(data.rounded())) Mo") } }
+                }.font(.subheadline)
+                if entry.speeds.count > 1 {
+                    Text("Vitesse").font(.headline)
+                    Chart(entry.speeds.indices, id: \.self) { i in
+                        LineMark(x: .value("Heure", Date(timeIntervalSince1970: entry.speeds[i][0])), y: .value("km/h", entry.speeds[i][1]))
+                            .foregroundStyle(gold)
+                    }
+                    .chartYAxisLabel("km/h").frame(height: 200)
+                }
+            }.padding()
+        }
+        .navigationTitle("\(entry.origin) → \(entry.destination)")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - Points Grand Voyageur Le Club (espace TGV INOUI)
+
+/// Reads the points shown in the user's own TGV INOUI space (signed in by the user,
+/// same sign-in store as SNCF Connect). Nothing is sent anywhere but the Wallet card.
+@MainActor final class ClubPoints: NSObject, ObservableObject, WKNavigationDelegate {
+    static let shared = ClubPoints()
+    struct Info: Codable, Equatable { var prime: Int; var status: Int?; var statusName: String?; var until: String?; var at: Date }
+    @Published private(set) var info: Info?
+    @Published private(set) var loading = false
+    @Published private(set) var needsLogin = false
+    private let key = "nextstop.clubPoints"
+    private static let page = URL(string: "https://www.tgvinoui.sncf/mon-espace")!
+
+    override init() {
+        super.init()
+        if let data = UserDefaults.standard.data(forKey: key) { info = try? JSONDecoder().decode(Info.self, from: data) }
+    }
+    lazy var webView: WKWebView = {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = WKWebsiteDataStore(forIdentifier: TicketAccountProvider.sncfConnect.dataStoreID)
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+        view.navigationDelegate = self
+        return view
+    }()
+    private var timeout: Task<Void, Never>?
+
+    func refresh() {
+        loading = true; needsLogin = false
+        webView.load(URLRequest(url: Self.page))
+        timeout?.cancel()
+        timeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(30))
+            guard let self, !Task.isCancelled, self.loading else { return }
+            self.loading = false; self.needsLogin = true
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task { await read() }
+    }
+
+    private func read() async {
+        let host = webView.url?.host ?? ""
+        guard host.hasSuffix("tgvinoui.sncf"), webView.url?.path.hasPrefix("/mon-espace") == true else {
+            if host.contains("monidentifiant") || host.contains("connexion") || webView.url?.path.contains("login") == true {
+                loading = false; needsLogin = true; timeout?.cancel()
+            }
+            return
+        }
+        let js = """
+        (() => { const h = document.documentElement.innerHTML;
+          const g = k => { const m = h.match(new RegExp('"' + k + '"[ ]*:[ ]*"?([^",}]*)')); return m ? m[1] : null; };
+          return JSON.stringify({ prime: g('pointsPrimes'), status: g('pointsStatut'), name: g('statut'), until: g('dateExpiration') }); })()
+        """
+        guard let raw = try? await webView.evaluateJavaScript(js) as? String,
+              let obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { return }
+        guard let prime = (obj["prime"] as? String).flatMap({ Int($0) }) else {
+            loading = false; needsLogin = true; timeout?.cancel(); return
+        }
+        let new = Info(prime: prime, status: (obj["status"] as? String).flatMap { Int($0) },
+                       statusName: obj["name"] as? String, until: obj["until"] as? String, at: Date())
+        info = new; loading = false; needsLogin = false; timeout?.cancel()
+        if let data = try? JSONEncoder().encode(new) { UserDefaults.standard.set(data, forKey: key) }
+    }
+}
+
+private struct ClubLoginWeb: UIViewRepresentable {
+    let view: WKWebView
+    func makeUIView(context: Context) -> WKWebView { view }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+struct ClubPointsCard: View {
+    @ObservedObject var points = ClubPoints.shared
+    @State private var login = false
+    private let gold = Color(red: 0.83, green: 0.72, blue: 0.43)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Mes points Le Club").font(.headline)
+                Spacer()
+                Button { points.refresh() } label: {
+                    if points.loading { ProgressView().controlSize(.small) } else { Image(systemName: "arrow.clockwise") }
+                }.buttonStyle(.bordered).controlSize(.small).accessibilityLabel("Actualiser mes points")
+            }
+            if let i = points.info {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("\(i.prime)").font(.system(size: 34, weight: .bold, design: .rounded)).foregroundStyle(gold).monospacedDigit()
+                    Text("Points Prime").font(.subheadline).foregroundStyle(.secondary)
+                }
+                if let s = i.status { Text("\(s) points statut" + (i.statusName.map { " · " + $0 } ?? "")).font(.caption) }
+                if let until = i.until { Text("Statut valable jusqu’au \(until)").font(.caption).foregroundStyle(.secondary) }
+                Text("Mis à jour \(i.at.formatted(.relative(presentation: .named)))").font(.caption2).foregroundStyle(.secondary)
+            } else if !points.loading && !points.needsLogin {
+                Text("Touche ↻ pour lire tes points sur ton espace TGV INOUI.").font(.caption).foregroundStyle(.secondary)
+            }
+            if points.needsLogin {
+                Button("Se connecter à mon espace TGV INOUI") { login = true }.font(.caption.weight(.semibold))
+            }
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 18))
+        .sheet(isPresented: $login, onDismiss: { points.refresh() }) {
+            NavigationStack {
+                ClubLoginWeb(view: points.webView)
+                    .navigationTitle("Espace TGV INOUI").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("OK") { login = false } } }
+            }
+        }
+        .task { if points.info == nil || Date().timeIntervalSince(points.info!.at) > 6 * 3600 { points.refresh() } }
+    }
+}
+
+// MARK: - Billet dans Cartes
+
+struct AddTicketToWallet: View {
+    let ticket: Ticket
+    @State private var busy = false
+    @State private var error: String?
+    @State private var pass: PKPass?
+    @State private var presenting = false
+    var body: some View {
+        VStack(spacing: 6) {
+            Button { Task { await add() } } label: {
+                HStack(spacing: 8) {
+                    if busy { ProgressView().tint(.black) } else { Image(systemName: "wallet.pass.fill") }
+                    Text("Ajouter le billet à Cartes").fontWeight(.semibold)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 13)
+                .background(.white, in: RoundedRectangle(cornerRadius: 12)).foregroundStyle(.black)
+            }.buttonStyle(.plain).disabled(busy)
+            if let error { Text(error).font(.caption).foregroundStyle(.orange).multilineTextAlignment(.center) }
+            else { Text("Voie et retard mis à jour automatiquement dans Cartes.").font(.caption2).foregroundStyle(.secondary) }
+        }
+        .sheet(isPresented: $presenting) { if let pass { WalletAddSheet(pass: pass).ignoresSafeArea() } }
+    }
+    private func add() async {
+        busy = true; error = nil
+        defer { busy = false }
+        let payload = ticket.barcodePNG.contains(",") ? String(ticket.barcodePNG.split(separator: ",", maxSplits: 1)[1]) : ticket.barcodePNG
+        guard let data = Data(base64Encoded: payload), let image = UIImage(data: data),
+              let code = await AddClubCardToWallet.readBarcode(image) else {
+            error = "Le code du billet n’a pas pu être lu exactement : aucune carte n’a été créée."; return
+        }
+        guard let token = OllivRailServer.deviceToken else { error = "Serveur NextStop non configuré."; return }
+        if !TrainLiveActivityManager.lastTickets.isEmpty {
+            OllivRailServer.syncTrips(TrainLiveActivityManager.lastTickets)
+            try? await Task.sleep(for: .seconds(2))
+        }
+        guard let pkpass = await OllivRailServer.ticketPass(["deviceToken": token, "tripId": ticket.id,
+                                                             "barcodeMessage": code.message, "barcodeFormat": code.format]),
+              let made = try? PKPass(data: pkpass) else {
+            error = "Le serveur n’a pas pu créer le billet. Réessaie plus tard."; return
+        }
+        pass = made; presenting = true
+    }
+}
+
+struct WalletAddSheet: UIViewControllerRepresentable {
+    let pass: PKPass
+    func makeUIViewController(context: Context) -> UIViewController { PKAddPassesViewController(pass: pass) ?? UIViewController() }
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}
 }

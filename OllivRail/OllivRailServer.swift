@@ -43,6 +43,20 @@ import ActivityKit
         return data
     }
 
+    /// Boarding pass for one ticket, kept up to date by the server (platform, delay).
+    static func ticketPass(_ body: [String: Any]) async -> Data? {
+        await request("POST", "v1/pass/ticket", body)
+    }
+    /// Train position from its Wi-Fi, for the live tracking page shared with someone.
+    private static var lastPositionAt = Date.distantPast
+    static func sendPosition(tripID: String, lat: Double, lon: Double, speed: Int?) {
+        guard let deviceToken, Date().timeIntervalSince(lastPositionAt) > 55 else { return }
+        lastPositionAt = Date()
+        var body: [String: Any] = ["deviceToken": deviceToken, "tripId": tripID, "lat": lat, "lon": lon]
+        if let speed { body["speed"] = speed }
+        Task { _ = await request("POST", "v1/position", body) }
+    }
+
     /// Signed Wallet card (.pkpass) for the Grand Voyageur Le Club card.
     static func clubPass(_ body: [String: Any]) async -> Data? {
         await request("POST", "v1/pass/club", body)

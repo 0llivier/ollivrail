@@ -293,6 +293,7 @@ struct TicketDetail: View {
                     TrainCompositionCard(ticket: ticket)
                     TrafficInfoCard(ticket: ticket, stops: schedule?.stops.map(\.name) ?? [])
                     ArrivalWeatherCard(ticket: ticket)
+                    if ticket.hasBarcode && ticket.arrivalDate > Date() { AddTicketToWallet(ticket: ticket) }
                     TripExtrasCard(ticket: ticket)
                     Button { trainDetails = true } label: {
                         HStack {
