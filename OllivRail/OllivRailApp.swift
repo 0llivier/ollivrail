@@ -449,8 +449,17 @@ struct TravelStatsView: View {
         return t.source == "maxJeune" || (!digits.isEmpty && digits.allSatisfy { $0 == "0" })
     }
     private func top(_ key: (Ticket) -> String, _ n: Int = 3) -> [(String, Int)] {
-        Dictionary(grouping: trips, by: key).map { ($0.key, $0.value.count) }
-            .filter { !$0.0.isEmpty }.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }.prefix(n).map { $0 }
+        var counts: [String: Int] = [:]
+        for t in trips {
+            let k = key(t)
+            if !k.isEmpty { counts[k, default: 0] += 1 }
+        }
+        let sorted: [(String, Int)] = counts.map { (key: String, value: Int) -> (String, Int) in (key, value) }
+            .sorted { (a: (String, Int), b: (String, Int)) -> Bool in
+                if a.1 != b.1 { return a.1 > b.1 }
+                return a.0 < b.0
+            }
+        return Array(sorted.prefix(n))
     }
     private struct MonthCount: Identifiable { let month: Int; let count: Int; var id: Int { month } }
     private var perMonth: [MonthCount] {
@@ -463,42 +472,63 @@ struct TravelStatsView: View {
 
     var body: some View {
         List {
-            if years.count > 1 {
-                Picker("Année", selection: $year) { ForEach(years, id: \.self) { Text(String($0)).tag($0) } }
-                    .pickerStyle(.segmented)
-            }
-            Section {
-                HStack(spacing: 10) {
-                    tile("\(trips.count)", trips.count > 1 ? "trajets" : "trajet")
-                    tile(String(format: "%.0f h", hoursOnBoard), "à bord")
-                    tile("\(trips.filter(isFree).count)", "billets à 0 €")
-                }.listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-            }
-            if !trips.isEmpty {
-                Section("Trajets par mois") {
-                    Chart(perMonth) { item in
-                        BarMark(x: .value("Mois", monthName(item.month)), y: .value("Trajets", item.count))
-                            .foregroundStyle(gold).cornerRadius(3)
-                    }
-                    .chartYAxis { AxisMarks(position: .leading) }
-                    .frame(height: 170).padding(.vertical, 6)
-                }
-                Section("Destinations favorites") {
-                    ForEach(top { $0.destination }, id: \.0) { row($0.0, $0.1) }
-                }
-                Section("Trains les plus pris") {
-                    ForEach(top({ $0.trainNumber }), id: \.0) { item in
-                        let label = trips.first { $0.trainNumber == item.0 }?.trainLabel ?? ""
-                        row(label.isEmpty ? "Train \(item.0)" : (label.contains(item.0) ? label : label + " " + item.0), item.1)
-                    }
-                }
+            if years.count > 1 { yearPicker }
+            summarySection
+            if trips.isEmpty {
+                Text("Aucun trajet passé pour " + String(year) + ".").foregroundStyle(.secondary)
             } else {
-                Text("Aucun trajet passé pour \(String(year)).").foregroundStyle(.secondary)
+                chartSection
+                rankingSection(title: "Destinations favorites", rows: destinationRows)
+                rankingSection(title: "Trains les plus pris", rows: trainRows)
             }
         }
-        .navigationTitle("Statistiques \(String(year))")
+        .navigationTitle("Statistiques " + String(year))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { if !years.contains(year), let first = years.first { year = first } }
+    }
+
+    private var yearPicker: some View {
+        Picker("Année", selection: $year) {
+            ForEach(years, id: \.self) { y in Text(String(y)).tag(y) }
+        }.pickerStyle(.segmented)
+    }
+    private var summarySection: some View {
+        let count = trips.count
+        let free = trips.filter { isFree($0) }.count
+        let hours = String(format: "%.0f h", hoursOnBoard)
+        return Section {
+            HStack(spacing: 10) {
+                tile(String(count), count > 1 ? "trajets" : "trajet")
+                tile(hours, "à bord")
+                tile(String(free), "billets à 0 €")
+            }.listRowBackground(Color.clear).listRowInsets(EdgeInsets())
+        }
+    }
+    private var chartSection: some View {
+        let data: [MonthCount] = perMonth
+        return Section("Trajets par mois") {
+            Chart(data) { item in
+                BarMark(x: .value("Mois", monthName(item.month)), y: .value("Trajets", item.count))
+                    .foregroundStyle(gold)
+            }
+            .frame(height: 170).padding(.vertical, 6)
+        }
+    }
+    private struct RankRow: Identifiable { let id: String; let title: String; let count: Int }
+    private var destinationRows: [RankRow] {
+        top({ $0.destination }).map { RankRow(id: $0.0, title: $0.0, count: $0.1) }
+    }
+    private var trainRows: [RankRow] {
+        top({ $0.trainNumber }).map { item -> RankRow in
+            let label = trips.first(where: { $0.trainNumber == item.0 })?.trainLabel ?? ""
+            let title: String = label.isEmpty ? "Train " + item.0 : (label.contains(item.0) ? label : label + " " + item.0)
+            return RankRow(id: item.0, title: title, count: item.1)
+        }
+    }
+    private func rankingSection(title: String, rows: [RankRow]) -> some View {
+        Section(title) {
+            ForEach(rows) { r in row(r.title, r.count) }
+        }
     }
 
     private func tile(_ value: String, _ label: String) -> some View {
