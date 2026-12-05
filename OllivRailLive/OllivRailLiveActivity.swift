@@ -76,7 +76,7 @@ struct TrainLiveActivity: Widget {
                             }
                             Spacer(minLength: 0)
                             if !a.coach.isEmpty || !a.seat.isEmpty {
-                                Text([a.coach.isEmpty ? nil : "Voit. \(a.coach)", a.seat.isEmpty ? nil : "Pl. \(a.seat)"]
+                                Text([a.coach.isEmpty ? nil : "Voit. \(a.coach)" + (s.coachPosition.map { " (\($0))" } ?? ""), a.seat.isEmpty ? nil : "Pl. \(a.seat)"]
                                         .compactMap { $0 }.joined(separator: " · "))
                                     .font(.caption2.weight(.semibold)).foregroundStyle(gold)
                             }
