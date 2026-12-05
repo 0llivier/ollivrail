@@ -56,7 +56,17 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
         run: |
           mkdir -p ~/private_keys
-          printf '%s\n' "$ASC_KEY_P8" > ~/private_keys/AuthKey_${ASC_KEY_ID}.p8
+          # Remet la clé au format PEM, quelle que soit la façon dont elle a été collée.
+          python3 - <<'PY'
+          import os, re, base64, textwrap
+          raw = os.environ["ASC_KEY_P8"].replace("\r", "")
+          body = re.sub(r"-----(BEGIN|END)[A-Z ]*-----", "", raw)
+          body = re.sub(r"[^A-Za-z0-9+/=]", "", body)
+          print("Longueur du corps de la clé :", len(body), "| en-tête présent :", "BEGIN PRIVATE KEY" in raw)
+          base64.b64decode(body, validate=True)
+          pem = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(textwrap.wrap(body, 64)) + "\n-----END PRIVATE KEY-----\n"
+          open(os.path.expanduser("~/private_keys/AuthKey_%s.p8" % os.environ["ASC_KEY_ID"].strip()), "w").write(pem)
+          PY
 
       - name: Numéro de build unique
         run: |
