@@ -39,13 +39,39 @@ private func hhmm(_ date: Date) -> String {
 struct TrainLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: TrainActivityAttributes.self) { context in
-            LockScreenView(attributes: context.attributes, state: context.state)
+            TripLockScreen(attributes: context.attributes, state: context.state)
                 .widgetURL(tripLink(context.attributes.ticketID))
                 .activityBackgroundTint(Color.black.opacity(0.85))
                 .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
             let a = context.attributes, s = context.state
+            let onBoard = isOnBoard(s)
             return DynamicIsland {
+                if onBoard {
+                    DynamicIslandExpandedRegion(.leading) {
+                        NextStopBlock(state: s, compact: true).padding(.leading, 6)
+                    }
+                    DynamicIslandExpandedRegion(.trailing) {
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Link(destination: URL(string: "ollivrail://card")!) {
+                                Image(systemName: "qrcode").font(.system(size: 17, weight: .semibold))
+                                    .frame(width: 36, height: 36).background(Circle().fill(Color.white.opacity(0.16)))
+                            }
+                            if let speed = s.speedKmh, speed > 0 {
+                                Text("\(speed) km/h").font(.headline.bold()).monospacedDigit()
+                            }
+                        }.padding(.trailing, 6)
+                    }
+                    DynamicIslandExpandedRegion(.bottom) {
+                        HStack(spacing: 8) {
+                            DelayPill(state: s)
+                            Text(a.trainNumber).font(.caption).foregroundStyle(.white.opacity(0.7)).monospacedDigit()
+                            Spacer(minLength: 0)
+                            (Text("Arrivée ") + Text(hhmm(s.arrival.addingTimeInterval(Double(s.delayMinutes) * 60))).bold())
+                                .font(.caption).monospacedDigit()
+                        }.padding(.horizontal, 6)
+                    }
+                } else {
                 DynamicIslandExpandedRegion(.leading) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(hhmm(s.realDeparture)).font(.headline).monospacedDigit()
@@ -89,6 +115,7 @@ struct TrainLiveActivity: Widget {
                         DepartureBar(state: s, attributes: a).clipShape(RoundedRectangle(cornerRadius: 12))
                     }
                 }
+                }
             } compactLeading: {
                 HStack(spacing: 3) {
                     Image(systemName: "tram.fill").foregroundStyle(trainTint(s))
@@ -102,6 +129,95 @@ struct TrainLiveActivity: Widget {
             .widgetURL(tripLink(a.ticketID))
             .keylineTint(gold)
         }
+    }
+}
+
+/// Train under way, not yet arrived nor cancelled.
+private func isOnBoard(_ s: TrainActivityAttributes.ContentState) -> Bool {
+    let now = Date()
+    return !s.cancelled && now >= s.realDeparture && now < s.arrival.addingTimeInterval(Double(s.delayMinutes) * 60)
+}
+
+/// Before departure: the usual card. On board: next stop, delay, speed.
+private struct TripLockScreen: View {
+    let attributes: TrainActivityAttributes
+    let state: TrainActivityAttributes.ContentState
+    var body: some View {
+        if isOnBoard(state) {
+            OnBoardLockView(attributes: attributes, state: state)
+        } else {
+            LockScreenView(attributes: attributes, state: state)
+        }
+    }
+}
+
+/// « +4 min » with a red dot, or « À l’heure » with a green one.
+private struct DelayPill: View {
+    let state: TrainActivityAttributes.ContentState
+    var body: some View {
+        let late = state.delayMinutes > 0
+        HStack(spacing: 7) {
+            Circle().fill(late ? Color(red: 1, green: 0.36, blue: 0.36) : Color.green).frame(width: 8, height: 8)
+            Text(late ? "+\(state.delayMinutes) min" : "À l’heure").font(.subheadline.weight(.medium)).monospacedDigit()
+        }
+        .padding(.leading, 12).padding(.trailing, 18).padding(.vertical, 5)
+        .background(Capsule().fill(late ? Color(red: 0.30, green: 0.12, blue: 0.11) : Color(red: 0.08, green: 0.22, blue: 0.12)))
+    }
+}
+
+/// Next stop name, its time and the minutes left, on a vertical line.
+private struct NextStopBlock: View {
+    let state: TrainActivityAttributes.ContentState
+    var compact = false
+    var body: some View {
+        let arrival = state.arrival.addingTimeInterval(Double(state.delayMinutes) * 60)
+        let time = state.nextStopTime ?? arrival
+        let minutes = max(0, Int((time.timeIntervalSinceNow / 60).rounded(.up)))
+        VStack(alignment: .leading, spacing: compact ? 1 : 2) {
+            Text(state.nextStop ?? "Terminus").font(compact ? .caption : .subheadline).lineLimit(1)
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(hhmm(time)).font(compact ? .title3.bold() : .system(size: 30, weight: .bold)).monospacedDigit()
+                Text("\(minutes) min").font(compact ? .caption : .subheadline).foregroundStyle(.white.opacity(0.75)).monospacedDigit()
+            }
+        }
+    }
+}
+
+private struct OnBoardLockView: View {
+    let attributes: TrainActivityAttributes
+    let state: TrainActivityAttributes.ContentState
+    var body: some View {
+        HStack(alignment: .top, spacing: 14) {
+            // Vertical line with the train's position.
+            ZStack {
+                Capsule().fill(Color.white.opacity(0.55)).frame(width: 2.5)
+                Circle().fill(.white).frame(width: 12, height: 12)
+            }
+            .frame(width: 12).padding(.top, 6).padding(.bottom, 4)
+            VStack(alignment: .leading, spacing: 8) {
+                NextStopBlock(state: state)
+                HStack(spacing: 10) {
+                    DelayPill(state: state)
+                    Text(attributes.trainNumber).font(.subheadline).foregroundStyle(.white.opacity(0.7)).monospacedDigit()
+                }
+            }
+            Spacer(minLength: 6)
+            VStack(alignment: .trailing) {
+                Link(destination: URL(string: "ollivrail://card")!) {
+                    Image(systemName: "qrcode").font(.system(size: 22, weight: .semibold))
+                        .frame(width: 48, height: 48).background(Circle().fill(Color.white.opacity(0.16)))
+                }
+                Spacer(minLength: 4)
+                // Speed only from the train's Wi-Fi; nothing otherwise.
+                if let speed = state.speedKmh, speed > 0 {
+                    Text("\(speed) km/h").font(.system(size: 28, weight: .bold)).monospacedDigit()
+                        .minimumScaleFactor(0.7).lineLimit(1)
+                }
+            }
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 22).padding(.vertical, 16)
+        .frame(minHeight: 140)
     }
 }
 
