@@ -232,6 +232,7 @@ struct TicketCaptureResult { let ids: [String]; let warning: String? }
     }
     private var templates: [String: [String: Any]] = [:]
     private var lastSessionUpload = Date.distantPast
+    private var lastCookieFingerprint = 0
     func recordTemplate(_ body: [String: Any]) {
         guard let kind = body["kind"] as? String, ["list", "refresh"].contains(kind),
               let path = body["path"] as? String, path.hasPrefix("/") else { return }
@@ -249,9 +250,13 @@ struct TicketCaptureResult { let ids: [String]; let warning: String? }
     func uploadSessionIfNeeded() async {
         guard OllivRailServer.isConfigured else { note("serveur non configuré"); return }
         guard templates["list"] != nil else { note("requête officielle pas encore repérée"); return }
-        guard Date().timeIntervalSince(lastSessionUpload) > 1800 else { return }
-        lastSessionUpload = Date()
         let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        // Renvoyer aussitôt une session renouvelée par le site (nouveaux cookies),
+        // sinon au plus toutes les 30 min.
+        let fingerprint = cookies.filter { $0.domain.contains("sncf") }
+            .map { $0.name + "=" + $0.value }.sorted().joined(separator: ";").hashValue
+        guard fingerprint != lastCookieFingerprint || Date().timeIntervalSince(lastSessionUpload) > 1800 else { return }
+        lastSessionUpload = Date(); lastCookieFingerprint = fingerprint
         let relevant: [[String: Any]] = cookies.filter { $0.domain.contains("sncf") }.map { cookie in
             var entry: [String: Any] = ["name": cookie.name, "value": cookie.value, "domain": cookie.domain]
             if let expires = cookie.expiresDate { entry["expires"] = expires.timeIntervalSince1970 }
@@ -260,7 +265,7 @@ struct TicketCaptureResult { let ids: [String]; let warning: String? }
         let agent = (try? await webView.evaluateJavaScript("navigator.userAgent") as? String) ?? ""
         let ok = await OllivRailServer.uploadSession(provider: provider.rawValue, cookies: relevant, templates: templates, userAgent: agent)
         note(ok ? "envoyé au serveur (\(relevant.count) cookies)" : "échec de l’envoi au serveur")
-        if !ok { lastSessionUpload = .distantPast }
+        if !ok { lastSessionUpload = .distantPast; lastCookieFingerprint = 0 }
     }
     /// Tickets list fetched by the server, decoded exactly like a capture.
     func ingestFromServer(path: String, requestBody: String, data: Data, fetchedAt: Double) {
