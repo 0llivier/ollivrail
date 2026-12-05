@@ -506,7 +506,7 @@ struct MaxConfirmationBanner: View {
                                 .background(.white.opacity(0.12), in: Capsule())
                         }.buttonStyle(.plain)
                     case .notYetOpen(_, let deadline):
-                        Text("Tu auras jusqu’à \(MaxConfirmation.describe(deadline, now: context.date)) pour confirmer. OllivRail te le rappellera.")
+                        Text("Tu auras jusqu’à \(MaxConfirmation.describe(deadline, now: context.date)) pour confirmer. NextStop te le rappellera.")
                             .font(.caption).foregroundStyle(.secondary)
                     default:
                         EmptyView()

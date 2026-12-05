@@ -22,7 +22,7 @@ enum TicketLibraryError: LocalizedError {
     case unsupportedFormat, tooLarge, tooManyTickets, invalidTicket(Int, String), noTickets, readOnly, invalidDocument
     var errorDescription: String? {
         switch self {
-        case .unsupportedFormat: return "Format non reconnu. Choisissez un export JSON OllivRail, un PDF ou une image de billet."
+        case .unsupportedFormat: return "Format non reconnu. Choisissez un export JSON NextStop, un PDF ou une image de billet."
         case .tooLarge: return "Ce fichier dépasse la limite de 32 Mo."
         case .tooManyTickets: return "Ce fichier contient plus de 10 000 billets."
         case .invalidTicket(let index, let reason): return "Le billet \(index + 1) est invalide : \(reason). Aucun billet de ce fichier n’a été ajouté."
@@ -238,7 +238,7 @@ enum TicketImportCodec {
             }
         } catch {
             isReadOnly = true
-            startupError = "La bibliothèque OllivRail n’a pas pu être préparée ou lue. Aucun ancien billet n’est affiché et les imports sont suspendus. Vos fichiers sont conservés : \(error.localizedDescription)"
+            startupError = "La bibliothèque NextStop n’a pas pu être préparée ou lue. Aucun ancien billet n’est affiché et les imports sont suspendus. Vos fichiers sont conservés : \(error.localizedDescription)"
         }
     }
 

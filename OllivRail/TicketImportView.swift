@@ -54,7 +54,7 @@ struct TicketImportView: View {
                         Label("Importer un fichier", systemImage: "square.and.arrow.down")
                     }.disabled(library.isReadOnly || isImporting)
                     if isImporting { ProgressView("Import en cours…") }
-                    Text("Exports JSON OllivRail, PDF, PNG, JPEG et HEIC, jusqu’à 32 Mo. Les billets déjà présents sont conservés ; les doublons ne sont pas ajoutés. Un PDF ou une image est conservé comme document original.")
+                    Text("Exports JSON NextStop, PDF, PNG, JPEG et HEIC, jusqu’à 32 Mo. Les billets déjà présents sont conservés ; les doublons ne sont pas ajoutés. Un PDF ou une image est conservé comme document original.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Sauvegarder mes billets") {
@@ -108,7 +108,7 @@ struct TicketImportView: View {
                     if (error as NSError).code != NSUserCancelledError { notice = error.localizedDescription }
                 }
             }
-            .fileExporter(isPresented: $exporter, document: exportedDocument, contentType: .json, defaultFilename: "OllivRail-billets") { result in
+            .fileExporter(isPresented: $exporter, document: exportedDocument, contentType: .json, defaultFilename: "NextStop-billets") { result in
                 switch result {
                 case .success: notice = "L’export de vos billets a été enregistré."
                 case .failure(let error):
@@ -117,7 +117,7 @@ struct TicketImportView: View {
             }
             .quickLookPreview($previewURL)
             .sheet(item: $account) { TicketAccountConnectionView(session: store.accountSync.session(for: $0)) }
-            .alert("Bibliothèque OllivRail", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
+            .alert("Bibliothèque NextStop", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
                 Button("OK") { notice = nil }
             } message: { Text(notice ?? "") }
         }
@@ -133,7 +133,7 @@ struct OfficialTicketAccountsSection: View {
             Link(destination: URL(string: "https://www.maxjeune-tgvinoui.sncf/")!) {
                 Label("Ouvrir mon espace MAX JEUNE", systemImage: "arrow.up.forward.app")
             }
-            Text("Ces liens ouvrent votre navigateur. Pour synchroniser les billets dans OllivRail, utilisez les boutons Synchroniser mes comptes en haut de cet écran.")
+            Text("Ces liens ouvrent votre navigateur. Pour synchroniser les billets dans NextStop, utilisez les boutons Synchroniser mes comptes en haut de cet écran.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -146,7 +146,7 @@ private struct ServerStatusSection: View {
     @State private var testing = false
     @State private var accounts: [String: String] = [:]
     var body: some View {
-        Section("Serveur OllivRail") {
+        Section("Serveur NextStop") {
             LabeledContent("État", value: !OllivRailServer.isConfigured ? "Non configuré"
                            : OllivRailServer.deviceToken == nil ? "En attente d’Apple" : "Connecté")
             Button {

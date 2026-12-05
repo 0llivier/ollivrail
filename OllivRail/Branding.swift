@@ -62,13 +62,13 @@ struct OllivRailWordmark: View {
         HStack(spacing: 8) {
             OllivRailEmblem().frame(width: 30, height: 30)
             HStack(spacing: 1) {
-                Text("Olliv").font(.system(size: 22, weight: .light)).foregroundStyle(RailTheme.ink)
-                Text("Rail").font(.system(size: 22, weight: .semibold)).foregroundStyle(RailTheme.gold)
+                Text("Next").font(.system(size: 22, weight: .light)).foregroundStyle(RailTheme.ink)
+                Text("Stop").font(.system(size: 22, weight: .semibold)).foregroundStyle(RailTheme.gold)
             }
             .tracking(0.4)
         }
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("OllivRail")
+        .accessibilityLabel("NextStop")
     }
 }

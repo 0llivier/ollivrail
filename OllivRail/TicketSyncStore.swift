@@ -139,7 +139,7 @@ enum TicketSyncError: LocalizedError {
             snapshots = retained
         } catch {
             isReadOnly = true
-            startupError = "Les billets synchronisés OllivRail n’ont pas pu être préparés ou lus. Les fichiers sont conservés : \(error.localizedDescription)"
+            startupError = "Les billets synchronisés NextStop n’ont pas pu être préparés ou lus. Les fichiers sont conservés : \(error.localizedDescription)"
         }
     }
 

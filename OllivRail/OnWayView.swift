@@ -612,7 +612,7 @@ struct OnWayView: View {
             Button("Supprimer l’historique", role: .destructive) { store.deleteAllJourneys() }
             Button("Annuler", role: .cancel) {}
         } message: {
-            Text("Les trajets disparaîtront d’OllivRail sur cet iPhone. Tes billets ne sont pas touchés.")
+            Text("Les trajets disparaîtront de NextStop sur cet iPhone. Tes billets ne sont pas touchés.")
         }
     }
 }
@@ -761,7 +761,7 @@ struct TrainSearchView: View {
             Button("Supprimer l’historique", role: .destructive) { store.deleteAllJourneys() }
             Button("Annuler", role: .cancel) {}
         } message: {
-            Text("Les historiques disparaîtront d’OllivRail sur cet iPhone. Tes billets ne sont pas touchés.")
+            Text("Les historiques disparaîtront de NextStop sur cet iPhone. Tes billets ne sont pas touchés.")
         }
         .onChange(of: number) { _, _ in searched = false; onlineSchedule = nil; onlineError = nil }
         .onChange(of: date) { _, _ in searched = false; onlineSchedule = nil; onlineError = nil }

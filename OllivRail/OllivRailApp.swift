@@ -61,7 +61,7 @@ struct MainView: View {
                     }.buttonStyle(.plain).accessibilityLabel("Trajet en cours — ouvrir OnWay")
                 }
                 Button { account = true } label: { Image(systemName: "person.crop.circle").font(.title2) }
-                    .accessibilityLabel("Compte OllivRail")
+                    .accessibilityLabel("Compte NextStop")
             }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 8)
             Group {
                 switch tab {
@@ -360,7 +360,7 @@ struct LocalNetworkRequestRow: View {
             }
         }.foregroundStyle(RailTheme.ink)
         if probe.state == .done {
-            Text("Si iOS a affiché une demande, accepte-la. Le réglage « Réseau local » apparaît ensuite dans Réglages › OllivRail.")
+            Text("Si iOS a affiché une demande, accepte-la. Le réglage « Réseau local » apparaît ensuite dans Réglages › NextStop.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

@@ -632,7 +632,7 @@ struct TicketAccountConnectionView: View {
                         Text(session.message).font(.caption).foregroundStyle(session.needsAttention ? Color.orange : Color.secondary)
                     }
                     if let warning = session.parseWarning { Text(warning).font(.caption).foregroundStyle(.orange) }
-                    Text("Connectez-vous dans l’espace officiel ci-dessous. OllivRail conserve les billets reçus ; les réservations ne sont pas modifiées par la synchronisation.")
+                    Text("Connectez-vous dans l’espace officiel ci-dessous. NextStop conserve les billets reçus ; les réservations ne sont pas modifiées par la synchronisation.")
                         .font(.caption2).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
                 AccountWebContent(session: session)
@@ -688,7 +688,7 @@ struct TicketAccountSyncSection: View {
                     }
                 }
             }
-            Text("Les voyages lus sur les sites officiels sont enregistrés dans OllivRail. Une réservation absente d’une page n’est jamais considérée comme annulée.")
+            Text("Les voyages lus sur les sites officiels sont enregistrés dans NextStop. Une réservation absente d’une page n’est jamais considérée comme annulée.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
