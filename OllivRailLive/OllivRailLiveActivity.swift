@@ -47,32 +47,10 @@ struct TrainLiveActivity: Widget {
             let a = context.attributes, s = context.state
             let onBoard = isOnBoard(s)
             return DynamicIsland {
-                if onBoard {
-                    DynamicIslandExpandedRegion(.leading) {
-                        NextStopBlock(state: s, compact: true).padding(.leading, 6)
-                    }
-                    DynamicIslandExpandedRegion(.trailing) {
-                        VStack(alignment: .trailing, spacing: 4) {
-                            Link(destination: URL(string: "ollivrail://card")!) {
-                                Image(systemName: "qrcode").font(.system(size: 17, weight: .semibold))
-                                    .frame(width: 36, height: 36).background(Circle().fill(Color.white.opacity(0.16)))
-                            }
-                            if let speed = s.speedKmh, speed > 0 {
-                                Text("\(speed) km/h").font(.headline.bold()).monospacedDigit()
-                            }
-                        }.padding(.trailing, 6)
-                    }
-                    DynamicIslandExpandedRegion(.bottom) {
-                        HStack(spacing: 8) {
-                            DelayPill(state: s)
-                            Text(a.trainNumber).font(.caption).foregroundStyle(.white.opacity(0.7)).monospacedDigit()
-                            Spacer(minLength: 0)
-                            (Text("Arrivée ") + Text(hhmm(s.arrival.addingTimeInterval(Double(s.delayMinutes) * 60))).bold())
-                                .font(.caption).monospacedDigit()
-                        }.padding(.horizontal, 6)
-                    }
-                } else {
                 DynamicIslandExpandedRegion(.leading) {
+                    if onBoard {
+                        NextStopBlock(state: s, compact: true).padding(.leading, 6)
+                    } else {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(hhmm(s.realDeparture)).font(.headline).monospacedDigit()
                             .foregroundStyle(s.departureDelayMinutes > 0 ? .orange : .white)
@@ -82,7 +60,19 @@ struct TrainLiveActivity: Widget {
                         }
                     }
                 }
+                }
                 DynamicIslandExpandedRegion(.trailing) {
+                    if onBoard {
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Link(destination: URL(string: "ollivrail://card")!) {
+                                Image(systemName: "qrcode").font(.system(size: 17, weight: .semibold))
+                                    .frame(width: 36, height: 36).background(Circle().fill(Color.white.opacity(0.16)))
+                            }
+                            if let speed = s.speedKmh, speed > 0 {
+                                Text("\(speed) km/h").font(.headline.bold()).monospacedDigit()
+                            }
+                        }.padding(.trailing, 6)
+                    } else {
                     VStack(alignment: .trailing, spacing: 2) {
                         Text(hhmm(s.arrival.addingTimeInterval(Double(s.delayMinutes) * 60))).font(.headline).monospacedDigit()
                             .foregroundStyle(s.delayMinutes > 0 ? .orange : .white)
@@ -94,10 +84,22 @@ struct TrainLiveActivity: Widget {
                         }
                     }
                 }
+                }
                 DynamicIslandExpandedRegion(.center) {
+                    if onBoard { EmptyView() } else {
                     Text("\(a.trainLabel)").font(.caption.weight(.semibold)).foregroundStyle(gold).lineLimit(1)
                 }
+                }
                 DynamicIslandExpandedRegion(.bottom) {
+                    if onBoard {
+                        HStack(spacing: 8) {
+                            DelayPill(state: s)
+                            Text(a.trainNumber).font(.caption).foregroundStyle(.white.opacity(0.7)).monospacedDigit()
+                            Spacer(minLength: 0)
+                            (Text("Arrivée ") + Text(hhmm(s.arrival.addingTimeInterval(Double(s.delayMinutes) * 60))).bold())
+                                .font(.caption).monospacedDigit()
+                        }.padding(.horizontal, 6)
+                    } else {
                     VStack(spacing: 6) {
                         TripProgress(state: s)
                         HStack(spacing: 6) {
