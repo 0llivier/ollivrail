@@ -67,3 +67,20 @@ struct TrainActivityAttributes: ActivityAttributes {
     var boardingCloseMinutes: Int
 }
 #endif
+
+
+/// Next departures of the favourite routes, for the « Trajets favoris » widget.
+struct FavoriteRoutesSnapshot: Codable {
+    struct Departure: Codable, Hashable { var departure: Date; var arrival: Date; var train: String; var eligible: Bool }
+    struct Route: Codable, Hashable { var from: String; var to: String; var departures: [Departure] }
+    var routes: [Route]
+    var updatedAt: Date
+    private static let key = "nextstop.widget.favorites"
+    static func save(_ s: FavoriteRoutesSnapshot) {
+        if let data = try? JSONEncoder().encode(s) { UserDefaults(suiteName: NextTrainSnapshot.appGroup)?.set(data, forKey: key) }
+    }
+    static func load() -> FavoriteRoutesSnapshot? {
+        guard let data = UserDefaults(suiteName: NextTrainSnapshot.appGroup)?.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(FavoriteRoutesSnapshot.self, from: data)
+    }
+}

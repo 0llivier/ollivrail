@@ -214,6 +214,8 @@ struct AccountView: View {
     @AppStorage("nextstop.leaveReminder") private var leaveReminder = true
     @AppStorage("nextstop.stopAlerts") private var stopAlerts = true
     @AppStorage("nextstop.lostItems") private var lostItems = true
+    @AppStorage("nextstop.morningBrief") private var morningBrief = true
+    @AppStorage("nextstop.morningHour") private var morningHour = 7
     @AppStorage("nextstop.autoOnboard") private var autoOnboard = true
     @AppStorage("nextstop.arrivalAlertMinutes") private var arrivalMinutes = 5
     @AppStorage("nextstop.bookingReminder") private var bookingReminder = true
@@ -267,6 +269,12 @@ struct AccountView: View {
                     NavigationLink { BadgesView() } label: {
                         Label("Badges et CO₂ évité", systemImage: "rosette")
                     }
+                    NavigationLink { TripSearchView() } label: {
+                        Label("Rechercher un trajet", systemImage: "magnifyingglass")
+                    }
+                    NavigationLink { PunctualityView() } label: {
+                        Label("Ponctualité d’un train", systemImage: "chart.line.uptrend.xyaxis")
+                    }
                     NavigationLink { FollowedTrainsView() } label: {
                         Label("Suivre le train d’un proche", systemImage: "person.2.wave.2")
                     }
@@ -293,6 +301,12 @@ struct AccountView: View {
                     .onChange(of: arrivalMinutes) { _, _ in OllivRailServer.syncTrips(TrainLiveActivityManager.lastTickets) }
                     Toggle(isOn: $stopAlerts) { Label("Alerte 5 min avant chaque arrêt", systemImage: "bell.badge") }
                     Toggle(isOn: $lostItems) { Label("Rappel « as-tu bien tout pris ? »", systemImage: "bag") }
+                    Toggle(isOn: $morningBrief) { Label("Résumé du matin les jours de train", systemImage: "sun.horizon") }
+                    if morningBrief {
+                        Picker(selection: $morningHour) {
+                            ForEach(5..<11) { Text("\($0) h").tag($0) }
+                        } label: { Label("Heure du résumé", systemImage: "clock") }
+                    }
                     Toggle(isOn: $leaveReminder) { Label("Me prévenir quand partir à la gare", systemImage: "figure.walk.departure") }
                     Toggle(isOn: $bookingReminder) { Label("Me rappeler de réserver mes trajets habituels", systemImage: "ticket") }
                         .onChange(of: leaveReminder) { _, on in if on { LeaveReminder.requestPermission() } }

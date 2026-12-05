@@ -55,6 +55,9 @@ struct TicketsView: View {
                         .accessibilityAddTraits(category == index ? .isSelected : [])
                     }
                 }
+                if category == 0 {
+                    NetworkStatusCard(ticket: store.tickets.filter { $0.arrival > Date().timeIntervalSince1970 }.min { $0.departure < $1.departure })
+                }
                 if category == 2 {
                     LoyaltyCardsView(store: loyaltyCards)
                 } else {
@@ -295,6 +298,7 @@ struct TicketDetail: View {
                     ArrivalWeatherCard(ticket: ticket)
                     if ticket.hasBarcode && ticket.arrivalDate > Date() { AddTicketToWallet(ticket: ticket) }
                     TripExtrasCard(ticket: ticket)
+                    TicketRailCards(ticket: ticket)
                     TicketPlusCards(ticket: ticket)
                     Button { trainDetails = true } label: {
                         HStack {

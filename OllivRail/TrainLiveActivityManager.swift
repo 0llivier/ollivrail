@@ -99,6 +99,8 @@ import WatchConnectivity
         if !OllivRailServer.handlesAlerts { await ConnectionWatch.check(tickets, now: now) }
         await TrafficWatch.check(tickets, now: now)
         await WeatherWatch.check(tickets, now: now)
+        await MorningBrief.plan(tickets, now: now)
+        await FavoriteRoutes.refreshWidget()
         MonthlyRecap.sendIfDue(now: now)
         if now.timeIntervalSince(lastFollowedCheck) > 600 { lastFollowedCheck = now; await FollowedTrains.check() }
         await updateWidget(tickets, now: now)
@@ -153,6 +155,7 @@ import WatchConnectivity
         await fillNextStopPlatform(&state, ticket: ticket)
         await TripAlerts.process(ticket: ticket, state: state, label: label(for: ticket))
         DelayHistory.record(ticket: ticket, state: state, now: now)
+        PunctualityLog.record(train: ticket.trainNumber, day: ticket.departureDate, delay: state.delayMinutes)
         await WakeAlarm.follow(ticket: ticket, state: state)
         // Re-render exactly when the display must change: 5 min before boarding
         // closes, at closing, at departure, then at arrival.
@@ -283,6 +286,7 @@ import WatchConnectivity
         if let voie = (matches.first { $0.isDeparture == false } ?? matches.first)?.voie?.value {
             stopPlatforms[cacheKey] = voie
             state.nextStopPlatform = voie
+            PlatformHistory.record(train: ticket.trainNumber, station: name, platform: voie, day: ticket.departureDate)
         }
     }
 
@@ -334,6 +338,7 @@ import WatchConnectivity
                let board = try? await LiveRailService.board(stationCode: code, date: ticket.departureDate),
                let voie = board.trains.first(where: { $0.trainNo == ticket.trainNumber && $0.voie?.value.isEmpty == false })?.voie?.value {
                 state.platform = voie
+                PlatformHistory.record(train: ticket.trainNumber, station: ticket.origin, platform: voie, day: ticket.departureDate)
             }
             // Arrival platform, from the destination station's live board.
             let destinationStop = schedule.stops.last { $0.name.searchKey.contains(destinationKey) || destinationKey.contains($0.name.searchKey) }
@@ -341,6 +346,9 @@ import WatchConnectivity
                let board = try? await LiveRailService.board(stationCode: code, date: ticket.departureDate) {
                 let matches = board.trains.filter { $0.trainNo == ticket.trainNumber && $0.voie?.value.isEmpty == false }
                 state.arrivalPlatform = (matches.first { $0.isDeparture == false } ?? matches.first)?.voie?.value
+                if let voie = state.arrivalPlatform {
+                    PlatformHistory.record(train: ticket.trainNumber, station: ticket.destination, platform: voie, day: ticket.departureDate)
+                }
             }
             if startIndex <= endIndex, !stops.isEmpty {
                 let leg = stops[startIndex...endIndex]
