@@ -590,6 +590,36 @@ private extension String {
 struct OnboardPortalCard: View {
     @ObservedObject var portal = OnboardPortal.shared
     @EnvironmentObject var store: RailStore
+    @State private var refreshing = false
+    @State private var lastTry: Date?
+
+    private func refresh() async {
+        guard !refreshing else { return }
+        refreshing = true
+        await portal.poll()
+        lastTry = Date()
+        refreshing = false
+    }
+    /// Refresh button and time of the last successful read.
+    private var syncRow: some View {
+        HStack(spacing: 8) {
+            if let at = portal.updatedAt {
+                Text("Dernière synchro \(at.formatted(.dateTime.hour().minute().second()))")
+            } else if let lastTry {
+                Text("Wi-Fi du train introuvable · essai \(lastTry.formatted(.dateTime.hour().minute()))")
+            } else {
+                Text("Recherche du Wi-Fi du train…")
+            }
+            Spacer()
+            Button { Task { await refresh() } } label: {
+                if refreshing { ProgressView().controlSize(.small) }
+                else { Label("Actualiser", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
+            }
+            .buttonStyle(.bordered).controlSize(.small).disabled(refreshing)
+            .accessibilityLabel("Actualiser le Wi-Fi du train")
+        }
+        .font(.caption2).foregroundStyle(.secondary)
+    }
 
     var body: some View {
         Group {
@@ -637,22 +667,27 @@ struct OnboardPortalCard: View {
                     if let used = portal.dataConsumedMB {
                         DataUsageBlock(used: used, total: portal.dataTotalMB, reset: portal.dataReset)
                     }
+                    syncRow
                 }
                 .padding(14)
                 .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 14))
             } else if store.isTravelling {
-                Label("Connecte-toi au Wi-Fi du train pour suivre ta consommation, le retard et la vitesse.",
-                      systemImage: "wifi.slash")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 14))
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Connecte-toi au Wi-Fi du train pour suivre ta consommation, le retard et la vitesse.",
+                          systemImage: "wifi.slash")
+                        .font(.caption).foregroundStyle(.secondary)
+                    syncRow
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 14))
             }
         }
         .task {
+            // Every minute, plus the « Actualiser » button.
             while !Task.isCancelled {
-                await portal.poll()
-                try? await Task.sleep(for: .seconds(portal.provider == nil ? 45 : 20))
+                await refresh()
+                try? await Task.sleep(for: .seconds(60))
             }
         }
     }

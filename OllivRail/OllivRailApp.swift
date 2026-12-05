@@ -21,6 +21,8 @@ enum RailTheme {
             MainView().environmentObject(store).environmentObject(liveJourney)
                 .preferredColorScheme(.dark)
                 .tint(RailTheme.accent)
+                // Switches in gold when on: white on black was hard to read.
+                .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.90, green: 0.76, blue: 0.48)))
                 .environment(\.locale, Locale(identifier: "fr_FR"))
         }
     }
