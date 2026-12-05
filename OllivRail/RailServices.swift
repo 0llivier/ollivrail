@@ -1,4 +1,6 @@
 import Foundation
+import SwiftUI
+import UserNotifications
 
 // Verified public contracts of an external timetable provider; no account cookies are used.
 enum LiveRailService {
@@ -370,4 +372,254 @@ extension ISO8601DateFormatter {
     static let fractional: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
     }()
+}
+
+// MARK: - Portail Wi-Fi à bord (wifi.sncf, TGV Lyria)
+
+/// Données du portail embarqué : cause du retard, qualité Wi-Fi, forfait data,
+/// distance au prochain arrêt. Lyria est interrogé quand wifi.sncf ne répond pas.
+@MainActor
+final class OnboardPortal: ObservableObject {
+    static let shared = OnboardPortal()
+
+    enum Provider: String { case sncf = "Wi-Fi SNCF", lyria = "TGV Lyria" }
+
+    struct NextStop { let name: String; let time: Date?; let remainingKm: Double?; let progress: Double? }
+
+    @Published private(set) var provider: Provider?
+    @Published private(set) var delayMinutes: Int?
+    @Published private(set) var delayReason: String?
+    @Published private(set) var wifiQuality: Int?
+    @Published private(set) var connectedDevices: Int?
+    @Published private(set) var dataConsumedMB: Double?
+    @Published private(set) var dataTotalMB: Double?
+    @Published private(set) var dataReset: Date?
+    @Published private(set) var nextStop: NextStop?
+    @Published private(set) var speedKmh: Int?
+    @Published private(set) var vehicleID: String?
+    @Published private(set) var updatedAt: Date?
+
+    private var lastNotifiedReason: String?
+
+    func poll() async {
+        if await pollSNCF() { provider = .sncf; updatedAt = Date(); notifyReason(); return }
+        if await pollLyria() { provider = .lyria; updatedAt = Date(); return }
+        if let updatedAt, Date().timeIntervalSince(updatedAt) > 300 { reset() }
+    }
+
+    private func reset() {
+        provider = nil; delayMinutes = nil; delayReason = nil; wifiQuality = nil; connectedDevices = nil
+        dataConsumedMB = nil; dataTotalMB = nil; dataReset = nil; nextStop = nil; speedKmh = nil
+        vehicleID = nil; updatedAt = nil
+    }
+
+    // MARK: wifi.sncf
+
+    private func pollSNCF() async -> Bool {
+        guard let details = await Self.json("https://wifi.sncf/router/api/train/details"),
+              details["stops"] is [[String: Any]] || details["number"] != nil else { return false }
+        async let statsTask = Self.json("https://wifi.sncf/router/api/connection/statistics")
+        async let statusTask = Self.json("https://wifi.sncf/router/api/connection/status")
+        async let gpsTask = Self.json("https://wifi.sncf/router/api/train/gps")
+        let (stats, status, gps) = await (statsTask, statusTask, gpsTask)
+
+        let stops = (details["stops"] as? [[String: Any]]) ?? []
+        var delay = Self.int(details["delay"]) ?? 0
+        if delay == 0 { delay = Self.int(stops.last?["delay"]) ?? 0 }
+        delayMinutes = delay
+        let reason = (details["delayReason"] as? String)?.trimmed
+            ?? stops.lazy.compactMap { ($0["delayReason"] as? String)?.trimmed }.first
+        delayReason = reason
+
+        // Prochain arrêt : premier segment dont la progression est < 100 %.
+        if let index = stops.firstIndex(where: { (Self.double(($0["progress"] as? [String: Any])?["progressPercentage"]) ?? 0) < 100 }) {
+            let target = stops.indices.contains(index + 1) ? stops[index + 1] : stops[index]
+            let progress = stops[index]["progress"] as? [String: Any]
+            let raw = (target["realDate"] as? String) ?? (target["theoricDate"] as? String)
+            nextStop = NextStop(name: (target["label"] as? String) ?? "—",
+                                time: raw.flatMap { ISO8601DateFormatter.fractional.date(from: $0) ?? ISO8601DateFormatter().date(from: $0) },
+                                remainingKm: Self.double(progress?["remainingDistance"]).map { $0 / 1000 },
+                                progress: Self.double(progress?["progressPercentage"]).map { $0 / 100 })
+        } else { nextStop = nil }
+
+        if let stats {
+            wifiQuality = Self.int(stats["quality"]).map { max(0, min(5, $0)) }
+            connectedDevices = Self.int(stats["devices"])
+        }
+        if let status {
+            let remaining = Self.double(status["remaining_data"]) ?? 0
+            let consumed = Self.double(status["consumed_data"]) ?? 0
+            if remaining + consumed > 0 {
+                dataConsumedMB = consumed / 1000; dataTotalMB = (remaining + consumed) / 1000
+            }
+            dataReset = Self.double(status["next_reset"]).map { Date(timeIntervalSince1970: $0 / 1000) }
+        }
+        if let speed = Self.double(gps?["speed"]) { speedKmh = Int((speed * 3.6).rounded()) }
+        vehicleID = nil
+        return true
+    }
+
+    // MARK: TGV Lyria (Next.js : slash final requis, réponses validées sur leur contenu)
+
+    private func pollLyria() async -> Bool {
+        let base = "https://wifi.tgv-lyria.com"
+        guard let gps = await Self.json("\(base)/api/train/gps/position/"),
+              Self.double(gps["latitude"]) != nil, Self.double(gps["longitude"]) != nil else { return false }
+        async let travelTask = Self.json("\(base)/api/travel/")
+        async let wifiTask = Self.json("\(base)/api/wifi/status/")
+        async let vehicleTask = Self.text("\(base)/api/transport/current/")
+        let (travel, wifi, vehicle) = await (travelTask, wifiTask, vehicleTask)
+
+        speedKmh = Self.double(gps["speed"]).map { Int(($0 * 3.6).rounded()) }
+        if let wifi, let quality = Self.double(wifi["quality"]) {
+            wifiQuality = max(0, min(5, Int(quality)))
+            connectedDevices = Self.double(wifi["nbConnectedDevices"]).map { Int($0) }
+        }
+        if let v = vehicle?.trimmed, v.count < 12, !v.contains("<") { vehicleID = v }
+
+        let overs = ((travel?["stopOvers"] as? [[String: Any]]) ?? [])
+            .sorted { (Self.int($0["order"]) ?? 0) < (Self.int($1["order"]) ?? 0) }
+        let stops: [(name: String, planned: Date?, real: Date?)] = overs.compactMap { raw in
+            guard let node = raw["node"] as? [String: Any] else { return nil }
+            let metas = (node["metadatas"] as? [[String: Any]]) ?? []
+            let fr = metas.first { ($0["locale"] as? String)?.hasPrefix("fr") == true } ?? metas.first
+            guard let name = (fr?["title"] as? String)?.trimmed else { return nil }
+            let s = raw["schedule"] as? [String: Any] ?? [:]
+            let planned = Self.date(s["initialArrivalDate"]) ?? Self.date(s["initialDepartureDate"])
+            let real = Self.date(s["realArrivalDate"]) ?? Self.date(s["realDepartureDate"])
+            return (name, planned, real)
+        }
+        let now = Date()
+        if let next = stops.first(where: { ($0.real ?? $0.planned ?? .distantPast) > now }) {
+            nextStop = NextStop(name: next.name, time: next.real ?? next.planned, remainingKm: nil, progress: nil)
+            if let r = next.real, let p = next.planned { delayMinutes = max(0, Int((r.timeIntervalSince(p) / 60).rounded())) }
+        }
+        delayReason = nil; dataConsumedMB = nil; dataTotalMB = nil; dataReset = nil
+        return true
+    }
+
+    // MARK: Notification de la cause du retard
+
+    private func notifyReason() {
+        guard let reason = delayReason, (delayMinutes ?? 0) >= 5, reason != lastNotifiedReason else { return }
+        lastNotifiedReason = reason
+        let content = UNMutableNotificationContent()
+        content.title = "Retard de \(delayMinutes ?? 0) min"
+        content.body = "Motif annoncé à bord : \(reason)"
+        content.interruptionLevel = .timeSensitive
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop.onboardReason", content: content, trigger: nil))
+    }
+
+    // MARK: Outils
+
+    private static func request(_ string: String) -> URLRequest? {
+        guard let url = URL(string: string) else { return nil }
+        var r = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        r.setValue("application/json", forHTTPHeaderField: "Accept")
+        return r
+    }
+    private static func json(_ string: String) async -> [String: Any]? {
+        guard let r = request(string), let result = try? await URLSession.shared.data(for: r),
+              (result.1 as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        let data = result.0
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+    private static func text(_ string: String) async -> String? {
+        guard let r = request(string), let result = try? await URLSession.shared.data(for: r),
+              (result.1 as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        let data = result.0
+        if let obj = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) {
+            if let s = obj as? String { return s }
+            if let d = obj as? [String: Any] { return (d["id"] ?? d["identification"] ?? d["number"]).map { "\($0)" } }
+        }
+        return String(data: data, encoding: .utf8)
+    }
+    private static func double(_ v: Any?) -> Double? {
+        if let d = v as? Double { return d.isFinite ? d : nil }
+        if let i = v as? Int { return Double(i) }
+        if let s = v as? String { return Double(s) }
+        return nil
+    }
+    private static func int(_ v: Any?) -> Int? { double(v).map { Int($0.rounded()) } }
+    private static func date(_ v: Any?) -> Date? {
+        guard let s = v as? String else { return nil }
+        return ISO8601DateFormatter.fractional.date(from: s) ?? ISO8601DateFormatter().date(from: s)
+    }
+}
+
+private extension String {
+    var trimmed: String? {
+        let t = trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+}
+
+/// Carte « À bord » : retard et motif, prochain arrêt, Wi-Fi et forfait data.
+struct OnboardPortalCard: View {
+    @ObservedObject var portal = OnboardPortal.shared
+
+    var body: some View {
+        Group {
+            if let provider = portal.provider {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("À bord · \(provider.rawValue)", systemImage: "tram.fill").font(.subheadline.bold())
+                        Spacer()
+                        if let id = portal.vehicleID { Text("Rame \(id)").font(.caption).foregroundStyle(.secondary) }
+                        if let s = portal.speedKmh { Text("\(s) km/h").font(.caption.bold()).monospacedDigit() }
+                    }
+                    if let delay = portal.delayMinutes {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: delay > 0 ? "clock.badge.exclamationmark" : "checkmark.circle")
+                                .foregroundStyle(delay > 0 ? .orange : .green)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(delay > 0 ? "Retard de \(delay) min" : "À l’heure").font(.subheadline.weight(.semibold))
+                                if let reason = portal.delayReason {
+                                    Text(reason).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    if let next = portal.nextStop {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Prochain arrêt : \(next.name)").font(.subheadline)
+                                Spacer()
+                                if let t = next.time { Text(t, format: .dateTime.hour().minute()).font(.subheadline.bold()).monospacedDigit() }
+                            }
+                            if let p = next.progress { ProgressView(value: min(1, max(0, p))).tint(Color(red: 0.86, green: 0.71, blue: 0.43)) }
+                            if let km = next.remainingKm { Text("Encore \(Int(km.rounded())) km").font(.caption).foregroundStyle(.secondary) }
+                        }
+                    }
+                    HStack(spacing: 14) {
+                        if let q = portal.wifiQuality {
+                            HStack(spacing: 4) {
+                                Image(systemName: q >= 3 ? "wifi" : "wifi.exclamationmark").foregroundStyle(q >= 3 ? .green : .orange)
+                                Text("\(q)/5").monospacedDigit()
+                                if let d = portal.connectedDevices { Text("· \(d) connectés").foregroundStyle(.secondary) }
+                            }.font(.caption)
+                        }
+                        Spacer()
+                        if let used = portal.dataConsumedMB, let total = portal.dataTotalMB {
+                            Text("Data \(Int(used.rounded())) / \(Int(total.rounded())) Mo").font(.caption).monospacedDigit()
+                        }
+                    }
+                    if let used = portal.dataConsumedMB, let total = portal.dataTotalMB, total > 0 {
+                        ProgressView(value: min(1, used / total)).tint(used / total > 0.85 ? .orange : .accentColor)
+                        if let reset = portal.dataReset {
+                            Text("Forfait renouvelé à \(reset.formatted(.dateTime.hour().minute()))").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(14)
+                .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                await portal.poll()
+                try? await Task.sleep(for: .seconds(portal.provider == nil ? 45 : 20))
+            }
+        }
+    }
 }

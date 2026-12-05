@@ -73,7 +73,7 @@ struct OnWayWorkspace: View {
             VStack(alignment: .leading, spacing: 14) {
                 Color.clear.frame(height: 0).id("onway-top")
                 HStack(spacing: 10) {
-                    Text("OLLIVRAIL").font(.headline.weight(.bold))
+                    Text("NEXTSTOP").font(.headline.weight(.bold))
                     Spacer()
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         let fresh = tracker.latest?.isFresh(at: context.date) == true
@@ -106,6 +106,7 @@ struct OnWayWorkspace: View {
                 if !railDebug.isEmpty { Text("Tracé : " + railDebug).font(.caption2).foregroundStyle(.secondary) }
                 if mode == 0 { mapControlsRow }
                 topPanel
+                OnboardPortalCard()
                 if tracker.isRunning { runningBar }
                 HStack {
                     Text("Horaires").font(.headline)
