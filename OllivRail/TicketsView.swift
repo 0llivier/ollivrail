@@ -1041,6 +1041,27 @@ enum TrainCompositionStore {
         guard let at = all[train + "|" + railServiceDate(departure)]?["at"] as? Double else { return true }
         return Date().timeIntervalSince1970 - at > maxAge(departure: departure.timeIntervalSince1970)
     }
+    /// Where the traveller's coach is in the train, in the direction of travel.
+    static func coachPosition(train: String, departure: Date, coach: String) -> String? {
+        let wanted = Int(coach.filter(\.isNumber))
+        guard let wanted, let c = composition(train: train, departure: departure),
+              let vehicles = c.vehiclesComposition, !vehicles.isEmpty else { return nil }
+        var offset = 0.0, total = 0.0, mine: Double?
+        for vehicle in vehicles {
+            let length = max(vehicle.lengthInCm ?? 0, 1)
+            if mine == nil, let car = vehicle.cars?.first(where: { Int($0.number ?? "") == wanted }),
+               let x = car.numberLabelPositionInCm { mine = offset + x }
+            offset += length
+        }
+        total = offset
+        guard let mine, total > 1 else { return nil }
+        var fraction = mine / total   // 0 = left of SNCF's picture
+        let icon = c.vehiclesInformationHeader?.iconId?.iconName?.lowercased() ?? ""
+        if icon.contains("right") { fraction = 1 - fraction }   // head on the right
+        if fraction < 0.34 { return "en tête" }
+        if fraction > 0.66 { return "en queue" }
+        return "au milieu"
+    }
     static func saveKeysIfMissing(train: String, departure: Date) {
         let all = UserDefaults.standard.dictionary(forKey: keysKey) as? [String: [String: String]] ?? [:]
         guard all[train + "|" + railServiceDate(departure)] == nil else { return }

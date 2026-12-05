@@ -186,7 +186,7 @@ struct LiveDisruption: Decodable, Identifiable {
         var label: String {
             if let stopName { return stopName }
             if let stopLabel { return stopLabel }
-            if let uic8Sncf { return "Gare \(uic8Sncf)" }
+            if let uic8Sncf { return UICStationNames.name(uic8Sncf) ?? "Gare \(uic8Sncf)" }
             return "Arrêt concerné"
         }
         var isRemoved: Bool {
@@ -250,3 +250,41 @@ func railDuration(_ minutes: Int) -> String {
     return String(format: "%d h %02d", minutes / 60, minutes % 60)
 }
 func railDelay(_ minutes: Double) -> String { "\(Int(minutes.rounded())) min" }
+
+
+/// Station names by UIC code, from SNCF open data (gares de voyageurs).
+/// Downloaded once (≈150 Ko), kept 30 days in Caches, usable offline.
+enum UICStationNames {
+    private static let url = URL(string: "https://ressources.data.sncf.com/api/explore/v2.1/catalog/datasets/gares-de-voyageurs/exports/json?select=nom,codes_uic")!
+    private static var file: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ollivrail-uic-names.json")
+    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [String: String]?
+    private static func key(_ code: String) -> String {
+        let digits = code.filter(\.isNumber)
+        return digits.count > 8 ? String(digits.suffix(8)) : digits
+    }
+    static func name(_ code: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        if cache == nil, let data = try? Data(contentsOf: file) {
+            cache = (try? JSONSerialization.jsonObject(with: data)) as? [String: String]
+        }
+        return cache?[key(code)]
+    }
+    static func refreshIfNeeded() async {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: file.path)
+        if let date = attrs?[.modificationDate] as? Date, Date().timeIntervalSince(date) < 30 * 86_400 { return }
+        guard let (data, response) = try? await URLSession.shared.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let rows = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { return }
+        var map: [String: String] = [:]
+        for row in rows {
+            guard let name = row["nom"] as? String, let codes = row["codes_uic"] as? String else { continue }
+            for code in codes.split(separator: ";") { map[key(String(code))] = name }
+        }
+        guard map.count > 500, let out = try? JSONSerialization.data(withJSONObject: map) else { return }
+        try? out.write(to: file, options: .atomic)
+        lock.lock(); cache = map; lock.unlock()
+    }
+}

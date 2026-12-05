@@ -15,6 +15,8 @@ struct TrainActivityAttributes: ActivityAttributes {
         var platform: String? = nil
         var departureDelayMinutes: Int = 0
         var arrivalPlatform: String? = nil
+        /// "en tête", "au milieu" or "en queue", from SNCF's composition.
+        var coachPosition: String? = nil
         /// Real departure (timetable + delay at the traveller's origin).
         var realDeparture: Date { departure.addingTimeInterval(Double(departureDelayMinutes) * 60) }
     }

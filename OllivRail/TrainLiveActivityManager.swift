@@ -175,6 +175,7 @@ import UserNotifications
                 if let next = leg.first(where: { $0.1 > now }) { state.nextStop = next.0; state.nextStopTime = next.1 }
             }
         }
+        state.coachPosition = TrainCompositionStore.coachPosition(train: ticket.trainNumber, departure: ticket.departureDate, coach: ticket.coach)
         if state.platform == nil,
            let info = TrainCompositionStore.composition(train: ticket.trainNumber, departure: ticket.departureDate)?.departurePositionInformation?.description {
             let voie = info.replacingOccurrences(of: "Voie", with: "").trimmingCharacters(in: .whitespaces)

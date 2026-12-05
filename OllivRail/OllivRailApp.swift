@@ -93,6 +93,7 @@ struct MainView: View {
         .sheet(isPresented: $account) { AccountView() }
         .task {
             store.accountSync.refreshConnectedAccounts()
+            Task.detached(priority: .utility) { await UICStationNames.refreshIfNeeded() }
             TrainLiveActivityManager.refresh(with: store.tickets)
             // Keep the Live Activity current while the app is open.
             while !Task.isCancelled {
