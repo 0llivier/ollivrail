@@ -78,6 +78,17 @@ struct TrainStop: Codable {
     func handleDeepLink(_ url: URL) {
         guard url.scheme == "ollivrail" else { return }
         if url.host == "onway" { requestedTab = "onway"; return }
+        if url.host == "ticket" {
+            // Next ticket, opened straight in full-screen code for the gates.
+            let now = Date().timeIntervalSince1970
+            guard let next = tickets.filter({ $0.arrival > now && $0.hasBarcode }).min(by: { $0.departure < $1.departure }) else {
+                requestedTab = "tickets"; return
+            }
+            requestedTicketScan = true
+            requestedTicketID = next.id
+            requestedTab = "tickets"
+            return
+        }
         guard url.host == "trip" else { return }
         let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let now = Date().timeIntervalSince1970

@@ -553,8 +553,23 @@ struct NextTrainIntent: AppIntent {
     }
 }
 
+struct ShowTicketIntent: AppIntent {
+    static var title: LocalizedStringResource = "Afficher mon billet"
+    static var description = IntentDescription("Ouvre le billet du prochain train en plein écran, prêt pour le portique.")
+    static var openAppWhenRun: Bool = true
+    @MainActor func perform() async throws -> some IntentResult {
+        if let url = URL(string: "ollivrail://ticket") { RailStore.current?.handleDeepLink(url) }
+        return .result()
+    }
+}
+
 struct NextStopShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
+        AppShortcut(intent: ShowTicketIntent(),
+                    phrases: ["Montre mon billet \(.applicationName)",
+                              "Mon billet \(.applicationName)",
+                              "Affiche mon billet sur \(.applicationName)"],
+                    shortTitle: "Mon billet", systemImageName: "qrcode")
         AppShortcut(intent: NextTrainIntent(),
                     phrases: ["Mon prochain train sur \(.applicationName)",
                               "Prochain train \(.applicationName)",
