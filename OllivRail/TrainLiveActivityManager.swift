@@ -9,6 +9,7 @@ import AlarmKit
 import BackgroundTasks
 import CoreLocation
 import UserNotifications
+import WatchConnectivity
 
 /// Starts a Live Activity about an hour before one of the user's trains leaves,
 /// keeps it updated while the app runs, and ends it after arrival.
@@ -111,6 +112,7 @@ import UserNotifications
             .sorted { $0.departure < $1.departure }.first
         guard let next else {
             if lastWidgetSnapshot != nil { NextTrainSnapshot.save(nil); lastWidgetSnapshot = nil; WidgetCenter.shared.reloadAllTimelines() }
+            WatchSync.send(nil, ticket: nil)
             return
         }
         var snapshot = NextTrainSnapshot(
@@ -133,6 +135,7 @@ import UserNotifications
         }
         var compared = snapshot; compared.updatedAt = lastWidgetSnapshot?.updatedAt ?? now
         guard compared != lastWidgetSnapshot else { return }
+        WatchSync.send(snapshot, ticket: next)
         NextTrainSnapshot.save(snapshot)
         lastWidgetSnapshot = snapshot
         WidgetCenter.shared.reloadAllTimelines()
@@ -1168,4 +1171,62 @@ struct DelayIntent: AppIntent {
         let delay = max(t.delayMinutes, t.arrivalDelay ?? 0)
         return .result(dialog: IntentDialog(stringLiteral: delay > 0 ? "\(t.trainLabel) a \(delay) minutes de retard." : "\(t.trainLabel) est à l’heure."))
     }
+}
+
+
+// MARK: - Apple Watch
+
+/// Sends the next train (and its ticket code) to the NextStop watch app.
+@MainActor final class WatchSync: NSObject, WCSessionDelegate {
+    static let shared = WatchSync()
+    private var activated = false
+    private var pending: [String: Any]?
+
+    static func send(_ snapshot: NextTrainSnapshot?, ticket: Ticket?) {
+        guard WCSession.isSupported() else { return }
+        var context: [String: Any] = ["sentAt": Date().timeIntervalSince1970]
+        if let s = snapshot {
+            let trip: [String: Any?] = ["label": s.trainLabel, "origin": s.origin, "destination": s.destination,
+                                        "departure": s.departure.timeIntervalSinceReferenceDate, "arrival": s.arrival.timeIntervalSinceReferenceDate,
+                                        "platform": s.platform, "coach": s.coach, "seat": s.seat, "delay": s.delayMinutes,
+                                        "arrivalDelay": s.arrivalDelay, "cancelled": s.cancelled, "nextStop": s.nextStop,
+                                        "nextStopTime": s.nextStopTime?.timeIntervalSinceReferenceDate, "nextStopPlatform": s.nextStopPlatform,
+                                        "updatedAt": s.updatedAt.timeIntervalSinceReferenceDate]
+            if let data = try? JSONSerialization.data(withJSONObject: trip.compactMapValues { $0 }) { context["trip"] = data }
+        } else {
+            context["empty"] = true
+        }
+        if let ticket, ticket.hasBarcode {
+            let payload = ticket.barcodePNG.contains(",") ? String(ticket.barcodePNG.split(separator: ",", maxSplits: 1)[1]) : ticket.barcodePNG
+            if let code = Data(base64Encoded: payload), code.count < 60_000 { context["code"] = code }
+        } else {
+            context["code"] = false
+        }
+        shared.deliver(context)
+    }
+
+    private func deliver(_ context: [String: Any]) {
+        let session = WCSession.default
+        if !activated {
+            pending = context
+            session.delegate = self
+            session.activate()
+            return
+        }
+        guard session.isPaired, session.isWatchAppInstalled else { return }
+        do { try session.updateApplicationContext(context) }
+        catch {
+            var light = context; light.removeValue(forKey: "code")
+            try? session.updateApplicationContext(light)
+        }
+    }
+
+    nonisolated func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState, error: Error?) {
+        Task { @MainActor in
+            self.activated = state == .activated
+            if let p = self.pending { self.pending = nil; self.deliver(p) }
+        }
+    }
+    nonisolated func sessionDidBecomeInactive(_ session: WCSession) {}
+    nonisolated func sessionDidDeactivate(_ session: WCSession) { session.activate() }
 }
