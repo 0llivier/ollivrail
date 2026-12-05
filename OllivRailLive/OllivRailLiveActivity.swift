@@ -8,6 +8,7 @@ struct OllivRailLiveBundle: WidgetBundle {
     var body: some Widget {
         TrainLiveActivity()
         NextTrainWidget()
+        DepartureBoardWidget()
         TicketControl()
         ClubCardControl()
     }
@@ -633,5 +634,89 @@ struct ClubCardControl: ControlWidget {
         }
         .displayName("Carte Le Club")
         .description("Affiche le code de ta carte Grand Voyageur Le Club en plein écran.")
+    }
+}
+
+
+// MARK: - Tableau des départs « à palettes »
+
+struct DepartureBoardWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "NextStopDepartureBoard", provider: NextTrainProvider()) { entry in
+            DepartureBoardView(entry: entry).containerBackground(Color(red: 0.07, green: 0.07, blue: 0.08), for: .widget)
+        }
+        .configurationDisplayName("Tableau des départs")
+        .description("Ton prochain train façon panneau à palettes.")
+        .supportedFamilies([.systemMedium, .systemLarge])
+    }
+}
+
+private struct FlapText: View {
+    let text: String
+    let width: Int
+    var color: Color = Color(red: 1, green: 0.82, blue: 0.25)
+    var body: some View {
+        let folded = Array(text.uppercased().folding(options: .diacriticInsensitive, locale: nil).prefix(width))
+        let chars: [Character] = folded + Array(repeating: Character(" "), count: max(0, width - folded.count))
+        HStack(spacing: 1.5) {
+            ForEach(Array(chars.enumerated()), id: \.offset) { _, ch in
+                ZStack {
+                    RoundedRectangle(cornerRadius: 2).fill(Color(white: 0.13))
+                    Rectangle().fill(Color.black.opacity(0.6)).frame(height: 0.8)
+                    Text(String(ch)).font(.system(size: 13, weight: .bold, design: .monospaced)).foregroundStyle(color)
+                }
+                .frame(width: 11, height: 17)
+            }
+        }
+    }
+}
+
+struct DepartureBoardView: View {
+    let entry: NextTrainEntry
+    @Environment(\.widgetFamily) private var family
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("DÉPARTS").font(.system(size: 11, weight: .heavy)).foregroundStyle(.white.opacity(0.8)).tracking(2)
+                Spacer()
+                Text(entry.date, style: .time).font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(.white.opacity(0.8))
+            }
+            if let t = entry.train {
+                let dep = t.departure.addingTimeInterval(Double(t.delayMinutes) * 60)
+                HStack(spacing: 6) {
+                    FlapText(text: hhmm(t.departure), width: 5, color: .white)
+                    FlapText(text: t.destination, width: family == .systemLarge ? 16 : 13)
+                }
+                HStack(spacing: 6) {
+                    FlapText(text: String(t.trainLabel.split(separator: " ").last ?? ""), width: 5, color: .white)
+                    FlapText(text: t.cancelled ? "SUPPRIME" : (t.delayMinutes > 0 ? "RETARD \(t.delayMinutes) MN" : "A L HEURE"), width: 11,
+                             color: t.cancelled ? .red : (t.delayMinutes > 0 ? .orange : Color(red: 1, green: 0.82, blue: 0.25)))
+                    Spacer(minLength: 0)
+                    VStack(spacing: 1) {
+                        Text("VOIE").font(.system(size: 8, weight: .bold)).foregroundStyle(.white.opacity(0.7))
+                        FlapText(text: t.platform ?? "-", width: 2, color: .white)
+                    }
+                }
+                if family == .systemLarge {
+                    HStack(spacing: 6) {
+                        FlapText(text: "DEP", width: 3, color: .white.opacity(0.7))
+                        FlapText(text: t.origin, width: 18)
+                    }
+                    if !t.coach.isEmpty {
+                        HStack(spacing: 6) {
+                            FlapText(text: "VOIT", width: 4, color: .white.opacity(0.7))
+                            FlapText(text: t.coach + (t.seat.isEmpty ? "" : " PL " + t.seat), width: 12)
+                        }
+                    }
+                    if dep > entry.date {
+                        Text(dep, style: .relative).font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+            } else {
+                FlapText(text: "AUCUN TRAIN", width: 13)
+            }
+            Spacer(minLength: 0)
+        }
+        .widgetURL(entry.train.map { tripLink($0.ticketID) })
     }
 }
