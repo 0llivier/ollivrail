@@ -14,6 +14,11 @@ struct NextTrainSnapshot: Codable, Hashable {
     var delayMinutes: Int
     var cancelled: Bool
     var updatedAt: Date
+    /// On board: arrival delay, next stop, its time and platform (widget « Mon trajet »).
+    var arrivalDelay: Int? = nil
+    var nextStop: String? = nil
+    var nextStopTime: Date? = nil
+    var nextStopPlatform: String? = nil
 
     static let appGroup = "group.app.maxrail.reconstruction"
     private static let key = "nextstop.widget.nextTrain"

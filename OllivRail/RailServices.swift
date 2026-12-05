@@ -398,12 +398,19 @@ final class OnboardPortal: ObservableObject {
     @Published private(set) var speedKmh: Int?
     @Published private(set) var vehicleID: String?
     @Published private(set) var updatedAt: Date?
+    @Published private(set) var latitude: Double?
+    @Published private(set) var longitude: Double?
+    @Published private(set) var trainNumber: String?
+    /// Bar car attendance, read loosely (the format is not documented).
+    @Published private(set) var barStatus: String?
+    struct SpeedSample: Identifiable { let id = UUID(); let date: Date; let kmh: Int }
+    @Published private(set) var speedSamples: [SpeedSample] = []
 
     private var lastNotifiedReason: String?
 
     func poll() async {
-        if await pollSNCF() { provider = .sncf; updatedAt = Date(); notifyReason(); notifyData(); return }
-        if await pollLyria() { provider = .lyria; updatedAt = Date(); return }
+        if await pollSNCF() { provider = .sncf; updatedAt = Date(); notifyReason(); notifyData(); record(); return }
+        if await pollLyria() { provider = .lyria; updatedAt = Date(); record(); return }
         if await pollNomad() { provider = .nomad; updatedAt = Date(); notifyData(); return }
         if let updatedAt, Date().timeIntervalSince(updatedAt) > 300 { reset() }
     }
@@ -411,8 +418,20 @@ final class OnboardPortal: ObservableObject {
     private func reset() {
         provider = nil; delayMinutes = nil; delayReason = nil; wifiQuality = nil; connectedDevices = nil
         dataConsumedMB = nil; dataTotalMB = nil; dataReset = nil; nextStop = nil; speedKmh = nil
-        vehicleID = nil; updatedAt = nil
+        vehicleID = nil; updatedAt = nil; latitude = nil; longitude = nil; barStatus = nil
     }
+
+    /// Speed curve of the trip and per-train maximum / data, for the end-of-trip summary.
+    private func record() {
+        guard let speed = speedKmh else { return }
+        if let train = trainNumber, recordedTrain != train { speedSamples = []; recordedTrain = train }
+        if speedSamples.last.map({ Date().timeIntervalSince($0.date) > 20 }) ?? true {
+            speedSamples.append(SpeedSample(date: Date(), kmh: speed))
+            if speedSamples.count > 900 { speedSamples.removeFirst(speedSamples.count - 900) }
+        }
+        if let train = trainNumber { OnboardStats.update(train: train, speed: speed, dataMB: dataConsumedMB) }
+    }
+    private var recordedTrain: String?
 
     // MARK: wifi.sncf
 
@@ -456,6 +475,10 @@ final class OnboardPortal: ObservableObject {
             dataReset = Self.double(status["next_reset"]).map { Date(timeIntervalSince1970: $0 / 1000) }
         }
         if let speed = Self.double(gps?["speed"]) { speedKmh = Int((speed * 3.6).rounded()) }
+        latitude = Self.double(gps?["latitude"]); longitude = Self.double(gps?["longitude"])
+        let number = (details["number"] as? String ?? (details["number"] as? Int).map(String.init) ?? "").filter(\.isNumber)
+        trainNumber = number.isEmpty ? nil : number
+        barStatus = Self.barLabel(await Self.json("https://wifi.sncf/router/api/bar/attendance"))
         vehicleID = nil
         return true
     }
@@ -472,6 +495,9 @@ final class OnboardPortal: ObservableObject {
         let (travel, wifi, vehicle) = await (travelTask, wifiTask, vehicleTask)
 
         speedKmh = Self.double(gps["speed"]).map { Int(($0 * 3.6).rounded()) }
+        latitude = Self.double(gps["latitude"]); longitude = Self.double(gps["longitude"])
+        trainNumber = (travel?["identification"] as? String).map { $0.filter(\.isNumber) }.flatMap { $0.isEmpty ? nil : $0 }
+        barStatus = nil
         if let wifi, let quality = Self.double(wifi["quality"]) {
             wifiQuality = max(0, min(5, Int(quality)))
             connectedDevices = Self.double(wifi["nbConnectedDevices"]).map { Int($0) }
@@ -508,7 +534,7 @@ final class OnboardPortal: ObservableObject {
         let quota = Self.double(usage["quota"]) ?? 0
         dataConsumedMB = used; dataTotalMB = quota > 0 ? quota : nil
         dataReset = nil; delayMinutes = nil; delayReason = nil; nextStop = nil; speedKmh = nil
-        wifiQuality = nil; connectedDevices = nil; vehicleID = nil
+        wifiQuality = nil; connectedDevices = nil; vehicleID = nil; latitude = nil; longitude = nil; barStatus = nil
         return true
     }
 
@@ -540,6 +566,33 @@ final class OnboardPortal: ObservableObject {
         content.body = "Motif annoncé à bord : \(reason)"
         content.interruptionLevel = .timeSensitive
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop.onboardReason", content: content, trigger: nil))
+    }
+
+    /// Looks for an attendance / occupancy value anywhere in the answer; nil if nothing readable.
+    private static func barLabel(_ json: [String: Any]?) -> String? {
+        guard let json else { return nil }
+        var found: Any?
+        func walk(_ v: Any, _ key: String) {
+            if found != nil { return }
+            if let d = v as? [String: Any] { for (k, x) in d { walk(x, k) } ; return }
+            if let a = v as? [Any] { a.forEach { walk($0, key) }; return }
+            if key.range(of: "attendance|affluence|occupancy|occupation|crowd|level|rate", options: [.regularExpression, .caseInsensitive]) != nil { found = v }
+        }
+        walk(json, "")
+        if let n = found.flatMap({ double($0) }) {
+            let pct = n <= 1 ? n * 100 : n
+            guard (0...100).contains(pct) else { return nil }
+            return pct < 34 ? "peu fréquenté" : (pct < 67 ? "fréquentation moyenne" : "très fréquenté")
+        }
+        if let t = found as? String, !t.isEmpty, t.count < 40 {
+            switch t.lowercased() {
+            case "low", "faible": return "peu fréquenté"
+            case "medium", "moyenne", "moderate": return "fréquentation moyenne"
+            case "high", "forte", "full": return "très fréquenté"
+            default: return t
+            }
+        }
+        return nil
     }
 
     // MARK: Outils
@@ -664,6 +717,12 @@ struct OnboardPortalCard: View {
                         }
                         Spacer()
                     }
+                    if let bar = portal.barStatus {
+                        Label("Bar : \(bar)", systemImage: "cup.and.saucer.fill").font(.caption)
+                    }
+                    if portal.speedSamples.count > 2, let top = portal.speedSamples.map(\.kmh).max() {
+                        Label("Vitesse max du trajet : \(top) km/h", systemImage: "gauge.with.dots.needle.67percent").font(.caption)
+                    }
                     if let used = portal.dataConsumedMB {
                         DataUsageBlock(used: used, total: portal.dataTotalMB, reset: portal.dataReset)
                     }
@@ -779,4 +838,30 @@ struct TripProgressCard: View {
         let m = Int((seconds / 60).rounded())
         return m >= 60 ? "\(m / 60) h \(String(format: "%02d", m % 60))" : "\(m) min"
     }
+}
+
+
+/// Per-train maximum speed and Wi-Fi data, kept for the end-of-trip summary.
+enum OnboardStats {
+    struct Entry: Codable { var maxSpeed: Int; var dataMB: Double? }
+    private static let key = "nextstop.onboardStats"
+    private static func dayKey(_ train: String, _ day: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.timeZone = TimeZone(identifier: "Europe/Paris")
+        return train + "|" + f.string(from: day)
+    }
+    private static func all() -> [String: Entry] {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return [:] }
+        return (try? JSONDecoder().decode([String: Entry].self, from: data)) ?? [:]
+    }
+    static func update(train: String, speed: Int, dataMB: Double?) {
+        var map = all()
+        let k = dayKey(train, Date())
+        var e = map[k] ?? Entry(maxSpeed: 0, dataMB: nil)
+        e.maxSpeed = max(e.maxSpeed, speed)
+        if let dataMB { e.dataMB = dataMB }
+        map[k] = e
+        if map.count > 60 { map = Dictionary(uniqueKeysWithValues: map.sorted { $0.key > $1.key }.prefix(60).map { ($0.key, $0.value) }) }
+        if let data = try? JSONEncoder().encode(map) { UserDefaults.standard.set(data, forKey: key) }
+    }
+    static func load(train: String, day: Date) -> Entry? { all()[dayKey(train, day)] }
 }

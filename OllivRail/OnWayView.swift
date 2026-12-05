@@ -8,6 +8,7 @@ import WebKit
 struct OnWayWorkspace: View {
     @EnvironmentObject var tracker: LiveJourneyService
     @EnvironmentObject var store: RailStore
+    @ObservedObject private var portal = OnboardPortal.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var mode = 0
     @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
@@ -281,7 +282,14 @@ struct OnWayWorkspace: View {
                     Circle().fill(.black).frame(width: 9, height: 9).overlay(Circle().stroke(.white, lineWidth: 2.5))
                 }
             }
-            if let position = estimatedPosition(at: context.date), tracker.latest?.source != .onboard {
+            // Real position sent by the train's Wi-Fi (TGV, Lyria), without starting the recording.
+            if let lat = portal.latitude, let lon = portal.longitude, tracker.latest?.source != .onboard {
+                Annotation("Train", coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon)) {
+                    Image(systemName: "tram.fill").font(.callout).foregroundStyle(.black)
+                        .padding(8).background(RailTheme.gold, in: Circle())
+                        .overlay(Circle().stroke(.white, lineWidth: 2))
+                }
+            } else if let position = estimatedPosition(at: context.date), tracker.latest?.source != .onboard {
                 Annotation("Train", coordinate: position) {
                     Image(systemName: "tram.fill").font(.callout).foregroundStyle(.black)
                         .padding(7).background(RailTheme.gold, in: Circle())
@@ -314,8 +322,21 @@ struct OnWayWorkspace: View {
                             LineMark(x: .value("Heure", point.measuredAt), y: .value("km/h", speed)).foregroundStyle(.mint)
                         }
                     }.chartYAxisLabel("km/h").padding()
+                } else if portal.speedSamples.count > 1 {
+                    let top = portal.speedSamples.map(\.kmh).max() ?? 0
+                    Chart(portal.speedSamples) { sample in
+                        LineMark(x: .value("Heure", sample.date), y: .value("km/h", sample.kmh)).foregroundStyle(RailTheme.gold)
+                        AreaMark(x: .value("Heure", sample.date), y: .value("km/h", sample.kmh))
+                            .foregroundStyle(RailTheme.gold.opacity(0.25))
+                    }
+                    .chartYAxisLabel("km/h")
+                    .overlay(alignment: .topLeading) {
+                        Text("Max \(top) km/h").font(.caption.bold()).padding(6)
+                            .background(.ultraThinMaterial, in: Capsule()).padding(8)
+                    }
+                    .padding()
                 } else {
-                    placeholder("gauge.with.dots.needle.33percent", "Vitesse indisponible", "La vitesse s’affiche pendant le suivi du trajet.")
+                    placeholder("gauge.with.dots.needle.33percent", "Vitesse indisponible", "La vitesse s’affiche avec le Wi-Fi du train ou pendant le suivi du trajet.")
                 }
             case 2:
                 let delays = tracker.stops.enumerated().compactMap { i, s in s.delay.map { (i, s.label, $0) } }

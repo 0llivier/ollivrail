@@ -94,6 +94,7 @@ import UserNotifications
         TripBackgroundKeeper.shared.update(active: !candidates.isEmpty)
         scheduleBackgroundRefresh()
         for ticket in candidates { await show(ticket, now: now) }
+        await ConnectionWatch.check(tickets, now: now)
         await updateWidget(tickets, now: now)
         await LeaveReminder.update(tickets, now: now)
         await BookingReminder.check(tickets, now: now)
@@ -115,10 +116,18 @@ import UserNotifications
             departure: next.departureDate, arrival: next.arrivalDate, platform: nil,
             coach: next.coach, seat: next.seat, delayMinutes: 0, cancelled: false, updatedAt: now)
         if next.departure - now.timeIntervalSince1970 < 3 * 3600 {
-            let live = await liveState(for: next)
+            var live = await liveState(for: next)
             snapshot.platform = live.platform
             snapshot.delayMinutes = live.departureDelayMinutes
             snapshot.cancelled = live.cancelled
+            if now >= live.realDeparture {
+                await mergeOnboard(&live, ticket: next, now: now)
+                await fillNextStopPlatform(&live, ticket: next)
+                snapshot.arrivalDelay = live.delayMinutes
+                snapshot.nextStop = live.nextStop
+                snapshot.nextStopTime = live.nextStopTime.map { Date(timeIntervalSince1970: ($0.timeIntervalSince1970 / 60).rounded() * 60) }
+                snapshot.nextStopPlatform = live.nextStopPlatform
+            }
         }
         var compared = snapshot; compared.updatedAt = lastWidgetSnapshot?.updatedAt ?? now
         guard compared != lastWidgetSnapshot else { return }
@@ -148,6 +157,7 @@ import UserNotifications
         scheduleStopNotification(state, ticket: ticket, now: now)
         if let activity = Activity<TrainActivityAttributes>.activities.first(where: { $0.attributes.ticketID == ticket.id }) {
             OllivRailServer.observe(activity)
+            if now > arrivalDate { TripSummary.sendIfNeeded(ticket: ticket, state: state, stops: schedules[ticket.id]) }
             if now > arrivalDate.addingTimeInterval(5 * 60) {
                 await activity.end(content, dismissalPolicy: .after(arrivalDate.addingTimeInterval(15 * 60)))
             } else if let voie = state.platform, voie != shownPlatforms[ticket.id], now < state.realDeparture {
@@ -155,7 +165,8 @@ import UserNotifications
                 let changed = shownPlatforms[ticket.id] != nil
                 shownPlatforms[ticket.id] = voie
                 let alert = AlertConfiguration(title: LocalizedStringResource(stringLiteral: (changed ? "Changement de voie · " : "Voie ") + voie),
-                                               body: LocalizedStringResource(stringLiteral: label(for: ticket) + " · départ " + hhmm(state.realDeparture)),
+                                               body: LocalizedStringResource(stringLiteral: label(for: ticket) + " · départ " + hhmm(state.realDeparture)
+                                                   + (ticket.coach.isEmpty ? "" : " · voiture \(ticket.coach)" + (state.coachPosition.map { " " + $0 } ?? ""))),
                                                sound: .default)
                 await activity.update(content, alertConfiguration: alert)
             } else if let alert = stopAlert(state, ticket: ticket, now: now) {
@@ -415,7 +426,8 @@ import UserNotifications
             if !departed, let platform = state.platform, platform != previous?.platform {
                 let changed = previous?.platform != nil
                 messages.append((changed ? "⚠️ Changement de voie" : "🚉 Voie affichée",
-                                 "\(label) part de la voie \(platform) à \(hhmm(state.realDeparture))" + (changed ? " (au lieu de \(previous!.platform!))." : ".")))
+                                 "\(label) part de la voie \(platform) à \(hhmm(state.realDeparture))" + (changed ? " (au lieu de \(previous!.platform!))." : ".")
+                                 + (ticket.coach.isEmpty ? "" : " Voiture \(ticket.coach)" + (state.coachPosition.map { ", " + $0 + " du train." } ?? "."))))
             }
         }
         if !state.cancelled, let platform = state.arrivalPlatform, platform != previous?.arrivalPlatform {
@@ -885,5 +897,124 @@ struct NextStopAlarmData: AlarmMetadata {}
             sent.insert(id)
         }
         UserDefaults.standard.set(Array(sent.suffix(60)), forKey: sentKey)
+    }
+}
+
+
+// MARK: - Résumé de fin de trajet et rappels G30
+
+@MainActor enum TripSummary {
+    private static let sentKey = "nextstop.tripSummaries"
+    static let g30DoneKey = "nextstop.g30Done"
+
+    static func sendIfNeeded(ticket: Ticket, state: TrainActivityAttributes.ContentState, stops: TrainSchedule?) {
+        var sent = Set(UserDefaults.standard.stringArray(forKey: sentKey) ?? [])
+        guard !sent.contains(ticket.id) else { return }
+        sent.insert(ticket.id)
+        UserDefaults.standard.set(Array(sent.suffix(200)), forKey: sentKey)
+
+        let start = state.realDeparture
+        let end = state.arrival.addingTimeInterval(Double(state.delayMinutes) * 60)
+        let minutes = max(0, Int(end.timeIntervalSince(start) / 60))
+        var parts = [minutes >= 60 ? "\(minutes / 60) h \(String(format: "%02d", minutes % 60))" : "\(minutes) min"]
+        if let km = distanceKm(ticket: ticket, schedule: stops) { parts.append("≈ \(km) km") }
+        parts.append(state.delayMinutes > 0 ? "retard +\(state.delayMinutes) min" : "à l’heure")
+        let onboard = OnboardStats.load(train: ticket.trainNumber, day: ticket.departureDate)
+        if let top = onboard?.maxSpeed, top > 0 { parts.append("vitesse max \(top) km/h") }
+        if let data = onboard?.dataMB, data > 0 { parts.append("\(Int(data.rounded())) Mo de Wi-Fi") }
+
+        let content = UNMutableNotificationContent()
+        content.title = "Trajet terminé · \(ticket.origin) → \(ticket.destination)"
+        content.body = parts.joined(separator: " · ")
+        content.categoryIdentifier = "NEXTSTOP_TRIP"
+        content.userInfo = ["ticketID": ticket.id]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop.summary." + ticket.id, content: content, trigger: nil))
+
+        if state.delayMinutes >= 30 { scheduleG30Reminders(ticket: ticket, delay: state.delayMinutes) }
+    }
+
+    /// Rail distance from the timetable's stop coordinates (×1.1 for curves).
+    private static func distanceKm(ticket: Ticket, schedule: TrainSchedule?) -> Int? {
+        guard let stops = schedule?.stops, !stops.isEmpty else { return nil }
+        let names = stops.map(\.name)
+        let range = travelledRange(names, origin: ticket.origin, destination: ticket.destination)
+        var total = 0.0
+        var previous: CLLocation?
+        for stop in stops[range] {
+            guard let lat = stop.lat, let lon = stop.lon else { continue }
+            let here = CLLocation(latitude: lat, longitude: lon)
+            if let previous { total += here.distance(from: previous) }
+            previous = here
+        }
+        return total > 1000 ? Int((total * 1.1 / 1000).rounded()) : nil
+    }
+
+    /// Reminders the next day, at 3 days and at 7 days, until the claim is marked as made.
+    static func scheduleG30Reminders(ticket: Ticket, delay: Int) {
+        guard !isG30Done(ticket.id) else { return }
+        for (i, days) in [1, 3, 7].enumerated() {
+            var parts = Calendar.current.dateComponents([.year, .month, .day], from: Date().addingTimeInterval(Double(days) * 86400))
+            parts.hour = 19; parts.minute = 0
+            let content = UNMutableNotificationContent()
+            content.title = "Garantie G30 · \(delay) min de retard"
+            content.body = "Pense à demander ta compensation pour le train \(ticket.trainNumber) \(ticket.origin) → \(ticket.destination)."
+            content.userInfo = ["ticketID": ticket.id]
+            UNUserNotificationCenter.current().add(UNNotificationRequest(
+                identifier: "nextstop.g30.\(ticket.id).\(i)", content: content,
+                trigger: UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)))
+        }
+    }
+    static func isG30Done(_ id: String) -> Bool { (UserDefaults.standard.stringArray(forKey: g30DoneKey) ?? []).contains(id) }
+    static func setG30Done(_ id: String, _ done: Bool) {
+        var all = Set(UserDefaults.standard.stringArray(forKey: g30DoneKey) ?? [])
+        if done { all.insert(id) } else { all.remove(id) }
+        UserDefaults.standard.set(Array(all), forKey: g30DoneKey)
+        if done {
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: (0..<3).map { "nextstop.g30.\(id).\($0)" })
+        }
+    }
+}
+
+// MARK: - Correspondance menacée
+
+@MainActor enum ConnectionWatch {
+    private static let key = "nextstop.connectionAlerts"
+
+    /// Two legs on the same station within 3 h: alert when the margin falls under 10 min, then when it is missed.
+    static func check(_ tickets: [Ticket], now: Date) async {
+        let sorted = tickets.filter { !$0.trainNumber.isEmpty }.sorted { $0.departure < $1.departure }
+        guard sorted.count > 1 else { return }
+        var sent = UserDefaults.standard.dictionary(forKey: key) as? [String: Int] ?? [:]
+        for (first, second) in zip(sorted, sorted.dropFirst()) {
+            let gap = second.departure - first.arrival
+            guard gap > 0, gap < 3 * 3600, first.trainNumber != second.trainNumber else { continue }
+            let a = first.destination.searchKey, b = second.origin.searchKey
+            guard a.contains(b) || b.contains(a) else { continue }
+            // Only from 3 h before the first train until the second one leaves.
+            guard now.timeIntervalSince1970 > first.departure - 3 * 3600, now.timeIntervalSince1970 < second.departure + 600 else { continue }
+            let leg1 = await TrainLiveActivityManager.liveState(for: first)
+            let leg2 = await TrainLiveActivityManager.liveState(for: second)
+            let arrival = leg1.arrival.addingTimeInterval(Double(leg1.delayMinutes) * 60)
+            let margin = Int(leg2.realDeparture.timeIntervalSince(arrival) / 60)
+            let level = margin < 0 ? 2 : (margin < 10 ? 1 : 0)
+            let id = first.id + ">" + second.id
+            guard level > (sent[id] ?? 0) else { continue }
+            sent[id] = level
+            let content = UNMutableNotificationContent()
+            content.title = level == 2 ? "❌ Correspondance manquée" : "⚠️ Correspondance menacée"
+            content.body = level == 2
+                ? "Arrivée à \(first.destination) à \(hhmm(arrival)), après le départ du train \(second.trainNumber) (\(hhmm(leg2.realDeparture)))."
+                : "Plus que \(margin) min pour prendre le train \(second.trainNumber) à \(second.origin) (départ \(hhmm(leg2.realDeparture))\(leg2.platform.map { ", voie " + $0 } ?? ""))."
+            content.sound = .default
+            content.interruptionLevel = .timeSensitive
+            content.userInfo = ["ticketID": second.id]
+            try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop.connection." + id, content: content, trigger: nil))
+        }
+        UserDefaults.standard.set(sent, forKey: key)
+    }
+    private static func hhmm(_ date: Date) -> String {
+        let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR")
+        f.timeZone = TimeZone(identifier: "Europe/Paris"); f.dateFormat = "HH:mm"
+        return f.string(from: date)
     }
 }

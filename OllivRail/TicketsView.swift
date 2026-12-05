@@ -1499,6 +1499,7 @@ struct TripExtrasCard: View {
     @State private var wakeOn = false
     @State private var preparingMessage = false
     @State private var copied = false
+    @State private var g30Done = false
 
     private var dayText: String {
         let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR"); f.timeZone = TimeZone(identifier: "Europe/Paris")
@@ -1566,6 +1567,9 @@ struct TripExtrasCard: View {
                     Text(isG30Train ? "Ce retard ouvre droit à la Garantie G30 : demandez-la dans SNCF Connect, rubrique Mes voyages."
                                     : "Vérifiez si ce retard ouvre droit à une compensation dans SNCF Connect, rubrique Mes voyages.")
                         .font(.caption).foregroundStyle(.secondary)
+                    Toggle(isOn: Binding(get: { g30Done }, set: { g30Done = $0; TripSummary.setG30Done(ticket.id, $0) })) {
+                        Text("Demande faite (plus de rappels)").font(.caption)
+                    }
                     HStack(spacing: 10) {
                         Button {
                             UIPasteboard.general.string = "Train \(ticket.trainNumber) du \(dayText) · \(ticket.origin) → \(ticket.destination) · retard constaté à l’arrivée : \(delay) min"
@@ -1579,6 +1583,15 @@ struct TripExtrasCard: View {
                 }
                 .padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 18))
+                .onAppear { g30Done = TripSummary.isG30Done(ticket.id) }
+            }
+            if ticket.departureDate > Date().addingTimeInterval(-3600) {
+                Button {
+                    let q = ("Gare " + ticket.origin).addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+                    if let url = URL(string: "maps://?q=" + q) { UIApplication.shared.open(url) }
+                } label: {
+                    row("Plan de la gare de départ", "map", busy: false)
+                }.buttonStyle(.plain)
             }
             if arrivalMessageWindow && ticket.arrivalDate > Date() {
                 Button {
