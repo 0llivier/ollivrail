@@ -38,6 +38,8 @@
 	</array>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>NextStop utilise votre position pour afficher la vitesse pendant le trajet et pour vous prévenir quand il est temps de partir à la gare.</string>
+	<key>NSAlarmKitUsageDescription</key>
+	<string>NextStop vous réveille avant votre gare si vous dormez dans le train, même en mode silencieux.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>NextStop ajoute vos trajets à un calendrier « NextStop » et le met à jour en cas d’échange ou d’annulation.</string>
 	<key>UIBackgroundModes</key>

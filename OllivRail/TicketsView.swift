@@ -1102,6 +1102,37 @@ enum TrainCompositionStore {
         guard let data = all[train + "|" + railServiceDate(departure)]?["json"] as? Data else { return nil }
         return try? JSONDecoder().decode(TrainComposition.self, from: data)
     }
+    /// On-board services and special coaches (bar, bikes, accessible seats)
+    /// read loosely from SNCF's composition, whatever its exact shape.
+    static func extras(train: String, departure: Date) -> (services: [String], coaches: [String]) {
+        let all = UserDefaults.standard.dictionary(forKey: dataKey) as? [String: [String: Any]] ?? [:]
+        guard let data = all[train + "|" + railServiceDate(departure)]?["json"] as? Data,
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return ([], []) }
+        var services: [String] = []
+        func collect(_ v: Any?) {
+            if let d = v as? [String: Any] {
+                for key in ["label", "accessibilityLabel", "title", "description"] {
+                    if let t = d[key] as? String, !t.isEmpty, t.count < 60, !services.contains(t) { services.append(t); break }
+                }
+                for (k, x) in d where !["label", "accessibilityLabel", "title", "description"].contains(k) { collect(x) }
+            } else if let a = v as? [Any] { a.forEach(collect) }
+            else if let t = v as? String, !t.isEmpty, t.count < 60, !services.contains(t) { services.append(t) }
+        }
+        collect(root["onBoardServices"])
+        services = services.filter { !$0.hasPrefix("http") && $0.range(of: "^[a-z_]+$", options: .regularExpression) == nil }
+        var coaches: [String] = []
+        for vehicle in (root["vehiclesComposition"] as? [[String: Any]]) ?? [] {
+            for car in (vehicle["cars"] as? [[String: Any]]) ?? [] {
+                let text = ((car["genericCarType"] as? String ?? "") + " " + (car["accessibilityLabel"] as? String ?? "")).lowercased()
+                let number = (car["number"] as? String).map { String(Int($0) ?? 0) } ?? ""
+                guard !number.isEmpty, number != "0" else { continue }
+                if text.contains("bar") || text.contains("restau") { coaches.append("Voiture-bar : voiture \(number)") }
+                if text.contains("velo") || text.contains("vélo") || text.contains("bike") { coaches.append("Espace vélos : voiture \(number)") }
+                if text.contains("pmr") || text.contains("fauteuil") || text.contains("wheelchair") { coaches.append("Places fauteuil : voiture \(number)") }
+            }
+        }
+        return (services, Array(NSOrderedSet(array: coaches)) as? [String] ?? coaches)
+    }
 }
 
 extension Notification.Name { static let trainCompositionUpdated = Notification.Name("ollivrail.trainCompositionUpdated") }
@@ -1140,6 +1171,20 @@ struct TrainCompositionCard: View {
                     }
                     if let label = composition.vehiclesCompositionLabel {
                         Text(label).font(.footnote.weight(.semibold))
+                    }
+                    let extras = TrainCompositionStore.extras(train: ticket.trainNumber, departure: ticket.departureDate)
+                    if !extras.coaches.isEmpty || !extras.services.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(extras.coaches, id: \.self) { line in
+                                Label(line, systemImage: line.hasPrefix("Voiture-bar") ? "cup.and.saucer.fill"
+                                      : line.hasPrefix("Espace vélos") ? "bicycle" : "figure.roll")
+                                    .font(.caption)
+                            }
+                            if !extras.services.isEmpty {
+                                Text("À bord : " + extras.services.prefix(6).joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     HStack(spacing: 8) {
                         if let dep = composition.departurePositionInformation?.description, !dep.isEmpty {
@@ -1376,6 +1421,7 @@ struct TripExtrasCard: View {
     @State private var stationPage: URL?
     private struct ShareItem: Identifiable { let id = UUID(); let text: String }
     @State private var messageItem: ShareItem?
+    @State private var wakeOn = false
     @State private var preparingMessage = false
     @State private var copied = false
 
@@ -1458,6 +1504,25 @@ struct TripExtrasCard: View {
                 }
                 .padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 18))
+            }
+            if arrivalMessageWindow && ticket.arrivalDate > Date() {
+                Button {
+                    Task {
+                        if wakeOn { await WakeAlarm.disable(); wakeOn = false }
+                        else { wakeOn = await WakeAlarm.enable(for: ticket) }
+                    }
+                } label: {
+                    HStack {
+                        Label(wakeOn ? "Réveil activé · \(WakeAlarm.minutesBefore) min avant l’arrivée" : "Me réveiller avant mon arrêt",
+                              systemImage: wakeOn ? "alarm.fill" : "alarm")
+                        Spacer()
+                        Image(systemName: wakeOn ? "checkmark.circle.fill" : "plus.circle").foregroundStyle(wakeOn ? .green : .secondary)
+                    }.font(.subheadline).padding(16)
+                        .background(RailTheme.card, in: Capsule())
+                        .overlay(Capsule().stroke(wakeOn ? Color.green.opacity(0.5) : .white.opacity(0.15)))
+                        .foregroundStyle(RailTheme.ink)
+                }.buttonStyle(.plain)
+                .onAppear { wakeOn = WakeAlarm.isOn(for: ticket) }
             }
             if arrivalMessageWindow {
                 Button { Task { await prepareArrivalMessage() } } label: {

@@ -1,9 +1,11 @@
 import Foundation
+import SwiftUI
 import ActivityKit
 import WidgetKit
 import MapKit
 import EventKit
 import AppIntents
+import AlarmKit
 import BackgroundTasks
 import CoreLocation
 import UserNotifications
@@ -94,6 +96,7 @@ import UserNotifications
         for ticket in candidates { await show(ticket, now: now) }
         await updateWidget(tickets, now: now)
         await LeaveReminder.update(tickets, now: now)
+        await BookingReminder.check(tickets, now: now)
         CalendarSync.sync(tickets)
     }
 
@@ -131,6 +134,7 @@ import UserNotifications
         await enrich(&state, ticket: ticket, now: now)
         await TripAlerts.process(ticket: ticket, state: state, label: label(for: ticket))
         DelayHistory.record(ticket: ticket, state: state, now: now)
+        await WakeAlarm.follow(ticket: ticket, state: state)
         // Re-render exactly when the display must change: 5 min before boarding
         // closes, at closing, at departure, then at arrival.
         let closing = state.realDeparture.addingTimeInterval(-Double(BoardingCountdown.closingMinutes(for: ticket) ?? 2) * 60)
@@ -660,5 +664,120 @@ enum ArrivalReminder {
     static var minutes: Int {
         let m = UserDefaults.standard.integer(forKey: "nextstop.arrivalAlertMinutes")
         return [5, 10, 15].contains(m) ? m : 5
+    }
+}
+
+
+// MARK: - Réveil à bord
+
+struct NextStopAlarmData: AlarmMetadata {}
+
+/// Alarm before the traveller's stop: a real alarm (AlarmKit, rings even in
+/// silent mode) on iOS 26+, otherwise a time-sensitive notification.
+/// Moved automatically when the train is late.
+@MainActor enum WakeAlarm {
+    private struct Saved: Codable { var ticketID: String; var alarmID: UUID; var fireAt: Date }
+    private static let key = "nextstop.wakeAlarm"
+    static var minutesBefore: Int {
+        let m = UserDefaults.standard.integer(forKey: "nextstop.wakeMinutes"); return m > 0 ? m : 10
+    }
+    private static var saved: Saved? {
+        get { UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(Saved.self, from: $0) } }
+        set { UserDefaults.standard.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: key) }
+    }
+    static func isOn(for ticket: Ticket) -> Bool { saved?.ticketID == ticket.id && (saved?.fireAt ?? .distantPast) > Date() }
+
+    @discardableResult
+    static func enable(for ticket: Ticket) async -> Bool {
+        let live = await TrainLiveActivityManager.liveState(for: ticket)
+        let arrival = ticket.arrivalDate.addingTimeInterval(Double(live.delayMinutes) * 60)
+        return await schedule(ticket: ticket, at: arrival.addingTimeInterval(-Double(minutesBefore) * 60))
+    }
+    static func disable() async {
+        if let s = saved { await cancel(s) }
+        saved = nil
+    }
+    /// Keeps the alarm in step with the live arrival time.
+    static func follow(ticket: Ticket, state: TrainActivityAttributes.ContentState) async {
+        guard let s = saved, s.ticketID == ticket.id else { return }
+        let target = state.arrival.addingTimeInterval(Double(state.delayMinutes - minutesBefore) * 60)
+        if abs(target.timeIntervalSince(s.fireAt)) >= 60, target > Date() { _ = await schedule(ticket: ticket, at: target) }
+    }
+
+    private static func schedule(ticket: Ticket, at date: Date) async -> Bool {
+        guard date > Date().addingTimeInterval(30) else { return false }
+        if let s = saved { await cancel(s) }
+        let id = UUID()
+        var ok = false
+        if #available(iOS 26.0, *) {
+            ok = await scheduleAlarm(id: id, ticket: ticket, at: date)
+        }
+        if !ok {
+            let content = UNMutableNotificationContent()
+            content.title = "⏰ Réveillez-vous, \(ticket.destination) dans \(minutesBefore) min"
+            content.body = "Votre arrêt approche. Préparez vos affaires."
+            content.sound = .defaultCritical
+            content.interruptionLevel = .timeSensitive
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: date.timeIntervalSinceNow, repeats: false)
+            ok = (try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "wake-" + id.uuidString, content: content, trigger: trigger))) != nil
+        }
+        if ok { saved = Saved(ticketID: ticket.id, alarmID: id, fireAt: date) }
+        return ok
+    }
+    private static func cancel(_ s: Saved) async {
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["wake-" + s.alarmID.uuidString])
+        if #available(iOS 26.0, *) { try? AlarmManager.shared.cancel(id: s.alarmID) }
+    }
+    @available(iOS 26.0, *)
+    private static func scheduleAlarm(id: UUID, ticket: Ticket, at date: Date) async -> Bool {
+        guard (try? await AlarmManager.shared.requestAuthorization()) == .authorized else { return false }
+        let alert = AlarmPresentation.Alert(title: LocalizedStringResource(stringLiteral: "\(ticket.destination) dans \(minutesBefore) min"),
+                                            stopButton: AlarmButton(text: "OK", textColor: .white, systemImageName: "checkmark"))
+        let attributes = AlarmAttributes<NextStopAlarmData>(presentation: AlarmPresentation(alert: alert), metadata: NextStopAlarmData(),
+                                                            tintColor: Color(red: 0.90, green: 0.76, blue: 0.48))
+        let config = AlarmManager.AlarmConfiguration<NextStopAlarmData>(schedule: .fixed(date), attributes: attributes)
+        return (try? await AlarmManager.shared.schedule(id: id, configuration: config)) != nil
+    }
+}
+
+
+// MARK: - Rappel de réservation (trajets habituels)
+
+/// For a route taken regularly (3 trips or more in 4 months), a reminder when
+/// the usual date approaches and no ticket has been booked yet.
+@MainActor enum BookingReminder {
+    private static let sentKey = "nextstop.bookingReminders"
+    static var enabled: Bool { UserDefaults.standard.object(forKey: "nextstop.bookingReminder") as? Bool ?? true }
+
+    static func check(_ tickets: [Ticket], now: Date) async {
+        guard enabled else { return }
+        let hour = Calendar.current.component(.hour, from: now)
+        guard (9...21).contains(hour) else { return }
+        let t = now.timeIntervalSince1970
+        var sent = Set(UserDefaults.standard.stringArray(forKey: sentKey) ?? [])
+        let fold: (String) -> String = { $0.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil).lowercased() }
+        let groups = Dictionary(grouping: tickets.filter { !$0.trainNumber.isEmpty }) { fold($0.origin) + "→" + fold($0.destination) }
+        for (route, list) in groups {
+            let past = list.filter { $0.departure < t && $0.departure > t - 120 * 86_400 }.map(\.departure).sorted()
+            var days: [Double] = []
+            for (a, b) in zip(past, past.dropFirst()) { let d = (b - a) / 86_400; if d >= 1 { days.append(d) } }
+            guard past.count >= 3, days.count >= 2, let last = past.last else { continue }
+            let median = days.sorted()[days.count / 2]
+            guard (5...40).contains(median) else { continue }
+            if list.contains(where: { $0.departure > t }) { continue }
+            let expected = last + median * 86_400
+            guard t >= expected - 6 * 86_400, t <= expected + 2 * 86_400 else { continue }
+            let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR"); f.dateFormat = "EEEE d MMMM"
+            let when = f.string(from: Date(timeIntervalSince1970: expected))
+            let id = route + "|" + String(Int(expected / 86_400))
+            guard !sent.contains(id), let sample = list.first else { continue }
+            let content = UNMutableNotificationContent()
+            content.title = "🎫 Pas encore de billet ?"
+            content.body = "Vous faites souvent \(sample.origin) → \(sample.destination) (environ tous les \(Int(median.rounded())) jours). Prochain trajet vers \(when) : pensez à réserver."
+            content.sound = .default
+            try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "booking-" + id, content: content, trigger: nil))
+            sent.insert(id)
+        }
+        UserDefaults.standard.set(Array(sent.suffix(60)), forKey: sentKey)
     }
 }

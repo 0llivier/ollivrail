@@ -1,6 +1,8 @@
 import SwiftUI
 import Network
 import Charts
+import MapKit
+import CoreLocation
 
 enum RailTheme {
     static let background = Color.black
@@ -43,12 +45,20 @@ struct MainView: View {
     @EnvironmentObject var store: RailStore
     @EnvironmentObject var tracker: LiveJourneyService
     @State private var tab: RailTab = .home
+    @ObservedObject private var network = NetworkStatus.shared
     @State private var account = false
     var body: some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
                 OllivRailWordmark()
                 Text(tab.rawValue).font(.headline).foregroundStyle(.secondary)
+                if !network.online {
+                    Label("Hors ligne", systemImage: "wifi.slash")
+                        .font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Color.orange.opacity(0.15), in: Capsule())
+                        .accessibilityLabel("Hors ligne : les données affichées sont celles enregistrées")
+                }
                 Spacer()
                 if tracker.isRunning {
                     Button { tab = .onway } label: { Image(systemName: "record.circle.fill").foregroundStyle(.red) }
@@ -163,6 +173,7 @@ struct AccountView: View {
     @AppStorage("nextstop.leaveReminder") private var leaveReminder = true
     @AppStorage("nextstop.autoOnboard") private var autoOnboard = true
     @AppStorage("nextstop.arrivalAlertMinutes") private var arrivalMinutes = 5
+    @AppStorage("nextstop.bookingReminder") private var bookingReminder = true
     var body: some View {
         NavigationStack {
             List {
@@ -212,6 +223,7 @@ struct AccountView: View {
                     } label: { Label("Rappel avant l’arrivée", systemImage: "bell.badge") }
                     .onChange(of: arrivalMinutes) { _, _ in OllivRailServer.syncTrips(TrainLiveActivityManager.lastTickets) }
                     Toggle(isOn: $leaveReminder) { Label("Me prévenir quand partir à la gare", systemImage: "figure.walk.departure") }
+                    Toggle(isOn: $bookingReminder) { Label("Me rappeler de réserver mes trajets habituels", systemImage: "ticket") }
                         .onChange(of: leaveReminder) { _, on in if on { LeaveReminder.requestPermission() } }
                 } footer: {
                     Text("Le rappel de départ utilise votre position et le temps de trajet jusqu’à la gare, avec 15 min de marge.")
@@ -493,6 +505,11 @@ struct TravelStatsView: View {
         List {
             if years.count > 1 { yearPicker }
             summarySection
+            if !trips.isEmpty {
+                NavigationLink { TravelMapView(trips: trips, year: year) } label: {
+                    Label("Carte de mes voyages", systemImage: "map")
+                }
+            }
             if trips.isEmpty {
                 Text("Aucun trajet passé pour " + String(year) + ".").foregroundStyle(.secondary)
             } else {
@@ -590,5 +607,97 @@ struct TravelStatsView: View {
             Spacer()
             Text("\(count)×").monospacedDigit().foregroundStyle(.secondary)
         }
+    }
+}
+
+
+// MARK: - Réseau (mode hors ligne)
+
+@MainActor final class NetworkStatus: ObservableObject {
+    static let shared = NetworkStatus()
+    @Published private(set) var online = true
+    private let monitor = NWPathMonitor()
+    private init() {
+        monitor.pathUpdateHandler = { path in
+            let up = path.status == .satisfied
+            Task { @MainActor in NetworkStatus.shared.online = up }
+        }
+        monitor.start(queue: DispatchQueue(label: "nextstop.network"))
+    }
+}
+
+// MARK: - Carte de mes voyages
+
+/// Every trip of the year drawn on a map, with an estimate of the distance.
+struct TravelMapView: View {
+    let trips: [Ticket]
+    let year: Int
+    @State private var coords: [String: CLLocationCoordinate2D] = [:]
+    @State private var loading = true
+    private let gold = Color(red: 0.90, green: 0.76, blue: 0.48)
+    private struct Leg: Identifiable { let id: String; let a: CLLocationCoordinate2D; let b: CLLocationCoordinate2D; let count: Int }
+    private struct Point: Identifiable { let id: String; let coordinate: CLLocationCoordinate2D }
+    private var points: [Point] { coords.map { Point(id: $0.key, coordinate: $0.value) }.sorted { $0.id < $1.id } }
+
+    private var legs: [Leg] {
+        var counts: [String: (String, String, Int)] = [:]
+        for t in trips {
+            let pair = [t.origin, t.destination].sorted()
+            let k = pair.joined(separator: "|")
+            counts[k] = (pair[0], pair[1], (counts[k]?.2 ?? 0) + 1)
+        }
+        return counts.compactMap { k, v in
+            guard let a = coords[v.0], let b = coords[v.1] else { return nil }
+            return Leg(id: k, a: a, b: b, count: v.2)
+        }
+    }
+    /// Straight-line distance × 1.2 (rail is rarely straight): an estimate.
+    private var kilometres: Int {
+        let metres = trips.reduce(0.0) { sum, t in
+            guard let a = coords[t.origin], let b = coords[t.destination] else { return sum }
+            return sum + CLLocation(latitude: a.latitude, longitude: a.longitude).distance(from: CLLocation(latitude: b.latitude, longitude: b.longitude))
+        }
+        return Int((metres * 1.2 / 1000).rounded())
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            Map {
+                ForEach(legs) { leg in
+                    MapPolyline(coordinates: [leg.a, leg.b]).stroke(gold, lineWidth: min(2 + Double(leg.count), 7))
+                }
+                ForEach(points) { p in
+                    Annotation(p.id, coordinate: p.coordinate) {
+                        Circle().fill(gold).frame(width: 9, height: 9).overlay(Circle().stroke(.black, lineWidth: 1.5))
+                    }
+                }
+            }
+            .mapStyle(.standard(pointsOfInterest: .excludingAll))
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("≈ \(kilometres.formatted(.number.locale(Locale(identifier: "fr_FR")))) km en \(String(year))").font(.headline)
+                    Text("\(trips.count) trajets · estimation d’après la distance entre les gares").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if loading { ProgressView() }
+            }.padding(16).background(RailTheme.card)
+        }
+        .navigationTitle("Carte \(String(year))").navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+    }
+    private func load() async {
+        var cache = (UserDefaults.standard.dictionary(forKey: "nextstop.stationCoords") as? [String: [Double]]) ?? [:]
+        var found: [String: CLLocationCoordinate2D] = [:]
+        for (k, v) in cache where v.count == 2 { found[k] = CLLocationCoordinate2D(latitude: v[0], longitude: v[1]) }
+        coords = found
+        let names = Set(trips.flatMap { [$0.origin, $0.destination] }).filter { found[$0] == nil }
+        for name in names.prefix(25) {
+            let geocoder = CLGeocoder()
+            if let c = try? await geocoder.geocodeAddressString("Gare " + name).first?.location?.coordinate {
+                found[name] = c; cache[name] = [c.latitude, c.longitude]
+                coords = found
+            }
+        }
+        UserDefaults.standard.set(cache, forKey: "nextstop.stationCoords")
+        loading = false
     }
 }
