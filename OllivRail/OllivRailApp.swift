@@ -5,25 +5,61 @@ import Charts
 import MapKit
 import CoreLocation
 
+/// Visual themes chosen in the account screen.
+enum AppTheme: String, CaseIterable, Identifiable {
+    case gold = "Doré", bordeaux = "Bordeaux", retro = "Rétro Corail"
+    var id: String { rawValue }
+    static var current: AppTheme { AppTheme(rawValue: UserDefaults.standard.string(forKey: "nextstop.theme") ?? "") ?? .gold }
+}
+
 enum RailTheme {
-    static let background = Color.black
-    static let card = Color(white: 0.065)
+    static var background: Color {
+        switch AppTheme.current {
+        case .gold: return .black
+        case .bordeaux: return Color(red: 0.09, green: 0.02, blue: 0.05)
+        case .retro: return Color(red: 0.10, green: 0.07, blue: 0.04)
+        }
+    }
+    static var card: Color {
+        switch AppTheme.current {
+        case .gold: return Color(white: 0.065)
+        case .bordeaux: return Color(red: 0.17, green: 0.05, blue: 0.10)
+        case .retro: return Color(red: 0.20, green: 0.13, blue: 0.07)
+        }
+    }
     static let ink = Color(white: 0.96)
-    static let accent = Color.white
+    static var accent: Color {
+        switch AppTheme.current {
+        case .gold: return .white
+        case .bordeaux: return Color(red: 0.98, green: 0.66, blue: 0.78)
+        case .retro: return Color(red: 1, green: 0.66, blue: 0.28)
+        }
+    }
+    /// Switch colour when on.
+    static var switchTint: Color {
+        switch AppTheme.current {
+        case .gold: return Color(red: 0.90, green: 0.76, blue: 0.48)
+        case .bordeaux: return Color(red: 0.85, green: 0.35, blue: 0.55)
+        case .retro: return Color(red: 0.95, green: 0.50, blue: 0.15)
+        }
+    }
 }
 
 @main struct OllivRailApp: App {
     @StateObject private var store = RailStore()
     @StateObject private var liveJourney = LiveJourneyService()
     @UIApplicationDelegateAdaptor(OllivRailAppDelegate.self) private var appDelegate
+    @AppStorage("nextstop.theme") private var theme = AppTheme.gold.rawValue
     init() { TrainLiveActivityManager.registerBackgroundRefresh() }
     var body: some Scene {
         WindowGroup {
             MainView().environmentObject(store).environmentObject(liveJourney)
+                .id(theme)   // a new theme redraws the whole app
+                .background(RailTheme.background)
                 .preferredColorScheme(.dark)
                 .tint(RailTheme.accent)
-                // Switches in gold when on: white on black was hard to read.
-                .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.90, green: 0.76, blue: 0.48)))
+                // Switches coloured when on: white on black was hard to read.
+                .toggleStyle(SwitchToggleStyle(tint: RailTheme.switchTint))
                 .environment(\.locale, Locale(identifier: "fr_FR"))
         }
     }
@@ -177,6 +213,7 @@ struct AccountView: View {
     @State private var calendars: [EKCalendar] = []
     @AppStorage("nextstop.leaveReminder") private var leaveReminder = true
     @AppStorage("nextstop.stopAlerts") private var stopAlerts = true
+    @AppStorage("nextstop.lostItems") private var lostItems = true
     @AppStorage("nextstop.autoOnboard") private var autoOnboard = true
     @AppStorage("nextstop.arrivalAlertMinutes") private var arrivalMinutes = 5
     @AppStorage("nextstop.bookingReminder") private var bookingReminder = true
@@ -220,6 +257,10 @@ struct AccountView: View {
                     NavigationLink { TripJournalView() } label: {
                         Label("Journal de mes trajets", systemImage: "book.closed")
                     }
+                    Picker(selection: Binding(get: { UserDefaults.standard.string(forKey: "nextstop.theme") ?? AppTheme.gold.rawValue },
+                                              set: { UserDefaults.standard.set($0, forKey: "nextstop.theme") })) {
+                        ForEach(AppTheme.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                    } label: { Label("Thème", systemImage: "paintpalette") }
                     NavigationLink { Journey3DView() } label: {
                         Label("Mes voyages en 3D", systemImage: "globe.europe.africa")
                     }
@@ -251,6 +292,7 @@ struct AccountView: View {
                     } label: { Label("Rappel avant l’arrivée", systemImage: "bell.badge") }
                     .onChange(of: arrivalMinutes) { _, _ in OllivRailServer.syncTrips(TrainLiveActivityManager.lastTickets) }
                     Toggle(isOn: $stopAlerts) { Label("Alerte 5 min avant chaque arrêt", systemImage: "bell.badge") }
+                    Toggle(isOn: $lostItems) { Label("Rappel « as-tu bien tout pris ? »", systemImage: "bag") }
                     Toggle(isOn: $leaveReminder) { Label("Me prévenir quand partir à la gare", systemImage: "figure.walk.departure") }
                     Toggle(isOn: $bookingReminder) { Label("Me rappeler de réserver mes trajets habituels", systemImage: "ticket") }
                         .onChange(of: leaveReminder) { _, on in if on { LeaveReminder.requestPermission() } }

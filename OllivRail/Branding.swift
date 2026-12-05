@@ -10,9 +10,15 @@ import UIKit
 
 extension RailTheme {
     /// Soft champagne gold used by the OllivRail mark.
-    static let gold = LinearGradient(colors: [Color(red: 0.97, green: 0.87, blue: 0.62),
-                                              Color(red: 0.80, green: 0.64, blue: 0.36)],
-                                     startPoint: .topLeading, endPoint: .bottomTrailing)
+    static var gold: LinearGradient {
+        let colors: [Color]
+        switch AppTheme.current {
+        case .gold: colors = [Color(red: 0.97, green: 0.87, blue: 0.62), Color(red: 0.80, green: 0.64, blue: 0.36)]
+        case .bordeaux: colors = [Color(red: 0.98, green: 0.72, blue: 0.82), Color(red: 0.76, green: 0.30, blue: 0.48)]
+        case .retro: colors = [Color(red: 1, green: 0.76, blue: 0.40), Color(red: 0.86, green: 0.42, blue: 0.14)]
+        }
+        return LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
 }
 
 /// OllivRail emblem: a fine gold ring framing two rails that converge

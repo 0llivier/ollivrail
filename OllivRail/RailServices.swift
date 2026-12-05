@@ -1002,6 +1002,7 @@ struct TripJournalDetail: View {
                     if let top = entry.maxSpeed, top > 0 { GridRow { Text("Vitesse max").foregroundStyle(.secondary); Text("\(top) km/h") } }
                     if let data = entry.dataMB, data > 0 { GridRow { Text("Wi-Fi").foregroundStyle(.secondary); Text("\(Int(data.rounded())) Mo") } }
                 }.font(.subheadline)
+                TripNotesCard(id: entry.id)
                 if entry.speeds.count > 1 {
                     Text("Vitesse").font(.headline)
                     Chart(entry.speeds.indices, id: \.self) { i in

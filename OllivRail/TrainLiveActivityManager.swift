@@ -98,6 +98,7 @@ import WatchConnectivity
         for ticket in candidates { await show(ticket, now: now) }
         if !OllivRailServer.handlesAlerts { await ConnectionWatch.check(tickets, now: now) }
         await TrafficWatch.check(tickets, now: now)
+        await WeatherWatch.check(tickets, now: now)
         MonthlyRecap.sendIfDue(now: now)
         if now.timeIntervalSince(lastFollowedCheck) > 600 { lastFollowedCheck = now; await FollowedTrains.check() }
         await updateWidget(tickets, now: now)
@@ -162,6 +163,7 @@ import WatchConnectivity
         let content = ActivityContent(state: state, staleDate: stale)
 
         scheduleStopNotification(state, ticket: ticket, now: now)
+        SleepMode.plan(ticket: ticket, arrival: state.arrival.addingTimeInterval(Double(state.delayMinutes) * 60), now: now)
         if let activity = Activity<TrainActivityAttributes>.activities.first(where: { $0.attributes.ticketID == ticket.id }) {
             OllivRailServer.observe(activity)
             if now > arrivalDate { TripSummary.sendIfNeeded(ticket: ticket, state: state, stops: schedules[ticket.id]) }

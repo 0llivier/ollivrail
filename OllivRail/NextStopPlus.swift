@@ -143,8 +143,18 @@ struct TicketPlusCards: View {
                 card("moon.stars.fill", "Soleil", "Trajet de nuit", "Pas de soleil direct pendant le trajet.")
             }
             if let schedule, legPoints(ticket, schedule: schedule).count > 1 {
+                if ticket.arrivalDate > Date() { RouteWeatherCard(points: legPoints(ticket, schedule: schedule)) }
                 LineProfileCard(points: legPoints(ticket, schedule: schedule), ticket: ticket)
             }
+            if ticket.arrivalDate > Date().addingTimeInterval(-3600) { ArrivalStationCard(ticket: ticket) }
+            if ticket.arrivalDate < Date() {
+                Link(destination: URL(string: "https://www.garesetconnexions.sncf/fr/service-client/a-vos-cotes/objet-perdu-trouve")!) {
+                    Label("Un objet oublié ? Déclarer une perte", systemImage: "bag.badge.questionmark")
+                        .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                        .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 18))
+                }
+            }
+            TripNotesCard(id: ticket.id)
         }
         .task(id: ticket.id) { await load() }
     }
@@ -472,6 +482,13 @@ struct OnboardExtrasSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                if let ticket {
+                    Section("Sommeil") {
+                        SleepToggle(ticket: ticket)
+                        Text("Notifications à 15, 10 puis 5 min de l’arrivée, relayées par vibrations sur l’Apple Watch, et rappel « as-tu bien tout pris ? ».")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Section("Par la fenêtre") {
                     Button { showWindow = true } label: { Label("Vue fenêtre (caméra)", systemImage: "camera.viewfinder") }
                 }
@@ -848,5 +865,279 @@ struct CameraCapture: UIViewControllerRepresentable {
             parent.dismiss()
         }
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { parent.dismiss() }
+    }
+}
+
+// MARK: - Mode « Je dors » et objets oubliés
+
+@MainActor enum SleepMode {
+    private static let key = "nextstop.sleepTrips"
+    static var lostItemReminder: Bool { UserDefaults.standard.object(forKey: "nextstop.lostItems") as? Bool ?? true }
+    static func isOn(_ id: String) -> Bool { (UserDefaults.standard.stringArray(forKey: key) ?? []).contains(id) }
+    static func set(_ id: String, _ on: Bool) {
+        var all = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+        if on { all.insert(id) } else {
+            all.remove(id)
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [15, 10, 5].map { "nextstop.sleep.\(id).\($0)" })
+        }
+        UserDefaults.standard.set(Array(all), forKey: key)
+    }
+
+    /// Re-planned at each update with the latest arrival time: gentle at -15 min,
+    /// firmer at -10, then « réveille-toi » at -5 (relayed with taps on the Apple Watch),
+    /// and at arrival « as-tu bien tout pris ? ».
+    static func plan(ticket: Ticket, arrival: Date, now: Date) {
+        let center = UNUserNotificationCenter.current()
+        if isOn(ticket.id) {
+            let steps: [(Int, String, String)] = [
+                (15, "🌙 Arrivée dans 15 min", "Tu arrives à \(ticket.destination) à \(plusHHmm(arrival)). Commence à te réveiller en douceur."),
+                (10, "⏰ Arrivée dans 10 min", "Range tes affaires : arrivée à \(plusHHmm(arrival))."),
+                (5, "🚨 Réveille-toi, arrivée dans 5 min", "Prochain arrêt : \(ticket.destination). Vérifie tes affaires.")]
+            for (minutes, title, body) in steps {
+                let fire = arrival.addingTimeInterval(-Double(minutes) * 60)
+                guard fire > now.addingTimeInterval(5) else { continue }
+                let c = UNMutableNotificationContent()
+                c.title = title; c.body = body
+                c.sound = minutes == 5 ? .defaultCritical : .default
+                c.interruptionLevel = .timeSensitive
+                c.userInfo = ["ticketID": ticket.id]
+                center.add(UNNotificationRequest(identifier: "nextstop.sleep.\(ticket.id).\(minutes)", content: c,
+                                                 trigger: UNTimeIntervalNotificationTrigger(timeInterval: fire.timeIntervalSince(now), repeats: false)))
+            }
+        }
+        if lostItemReminder, arrival > now.addingTimeInterval(5) {
+            let c = UNMutableNotificationContent()
+            c.title = "🎒 As-tu bien tout pris ?"
+            let place = [ticket.coach.isEmpty ? nil : "voiture \(ticket.coach)", ticket.seat.isEmpty ? nil : "place \(ticket.seat)"].compactMap { $0 }.joined(separator: ", ")
+            c.body = (place.isEmpty ? "" : "Tu étais en \(place). ") + "Téléphone, sac, veste, chargeur… Un oubli ? Le billet propose de déclarer la perte."
+            c.sound = .default
+            c.userInfo = ["ticketID": ticket.id]
+            center.add(UNNotificationRequest(identifier: "nextstop.lost.\(ticket.id)", content: c,
+                                             trigger: UNTimeIntervalNotificationTrigger(timeInterval: arrival.timeIntervalSince(now), repeats: false)))
+        }
+    }
+}
+
+struct SleepToggle: View {
+    let ticket: Ticket
+    @State private var on = false
+    var body: some View {
+        Toggle(isOn: Binding(get: { on }, set: { on = $0; SleepMode.set(ticket.id, $0); TrainLiveActivityManager.refresh(with: []) })) {
+            Label("Je dors : réveil progressif", systemImage: "bed.double.fill")
+        }
+        .onAppear { on = SleepMode.isOn(ticket.id) }
+    }
+}
+
+// MARK: - Gare d'arrivée : transports, taxis, vélos
+
+struct ArrivalStationCard: View {
+    let ticket: Ticket
+    struct Spot: Identifiable { let id = UUID(); let name: String; let meters: Int }
+    @State private var station: CLLocationCoordinate2D?
+    @State private var transit: [Spot] = []
+    @State private var taxis: [Spot] = []
+    @State private var bikes: [Spot] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("À l’arrivée · \(ticket.destination)", systemImage: "figure.walk.arrival").font(.subheadline.weight(.semibold)).foregroundStyle(plusGold)
+            section("Transports en commun", "tram.fill", transit)
+            section("Taxis", "car.fill", taxis)
+            section("Vélos", "bicycle", bikes)
+            if transit.isEmpty && taxis.isEmpty && bikes.isEmpty {
+                Text(station == nil ? "Recherche autour de la gare…" : "Rien trouvé autour de la gare.").font(.caption).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 10) {
+                if let station {
+                    Button {
+                        if let url = URL(string: "maps://?saddr=\(station.latitude),\(station.longitude)&dirflg=r") { UIApplication.shared.open(url) }
+                    } label: { Label("Itinéraire depuis la gare", systemImage: "map") }
+                }
+                Link(destination: URL(string: "https://m.uber.com/ul/?action=setPickup&pickup=my_location")!) { Label("VTC", systemImage: "car.side") }
+            }.font(.caption.weight(.semibold))
+            Text("Horaires des bus et métros : dans Plans, en touchant l’arrêt.").font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 18))
+        .task(id: ticket.id) { await load() }
+    }
+
+    @ViewBuilder private func section(_ title: String, _ icon: String, _ spots: [Spot]) -> some View {
+        if !spots.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                Label(title, systemImage: icon).font(.caption.weight(.semibold))
+                ForEach(spots.prefix(4)) { s in
+                    Text("\(s.name) · \(s.meters) m").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func load() async {
+        guard let c = await LeaveReminder.coordinate(of: ticket.destination) else { return }
+        station = c
+        let here = CLLocation(latitude: c.latitude, longitude: c.longitude)
+        func spots(_ items: [MKMapItem]) -> [Spot] {
+            items.compactMap { item in
+                guard let name = item.name else { return nil }
+                let p = item.placemark.coordinate
+                let d = Int(CLLocation(latitude: p.latitude, longitude: p.longitude).distance(from: here))
+                return d < 900 ? Spot(name: name, meters: d) : nil
+            }.sorted { $0.meters < $1.meters }
+        }
+        let poi = MKLocalPointsOfInterestRequest(center: c, radius: 700)
+        poi.pointOfInterestFilter = MKPointOfInterestFilter(including: [.publicTransport])
+        if let items = try? await MKLocalSearch(request: poi).start().mapItems {
+            transit = spots(items).filter { !$0.name.localizedCaseInsensitiveContains(ticket.destination) }
+        }
+        for (query, assign) in [("taxi", 0), ("location vélo", 1)] {
+            let r = MKLocalSearch.Request()
+            r.naturalLanguageQuery = query
+            r.region = MKCoordinateRegion(center: c, latitudinalMeters: 1600, longitudinalMeters: 1600)
+            let found = spots((try? await MKLocalSearch(request: r).start().mapItems) ?? [])
+            if assign == 0 { taxis = found } else { bikes = found }
+        }
+    }
+}
+
+// MARK: - Météo du trajet
+
+enum RouteWeather {
+    struct Point: Identifiable { let id = UUID(); let name: String; let time: Date; let rain: Double; let snow: Double; let gust: Double }
+    /// Forecast at ~5 points of the leg, at the time the train passes there (Open-Meteo, no key).
+    static func forecast(_ points: [LegPoint]) async -> [Point] {
+        let timed = points.filter { $0.time != nil }
+        guard timed.count > 1 else { return [] }
+        let step = max(1, timed.count / 5)
+        var picked = stride(from: 0, to: timed.count, by: step).map { timed[$0] }
+        if let last = timed.last, picked.last?.name != last.name { picked.append(last) }
+        var c = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
+        c.queryItems = [.init(name: "latitude", value: picked.map { String(format: "%.3f", $0.coordinate.latitude) }.joined(separator: ",")),
+                        .init(name: "longitude", value: picked.map { String(format: "%.3f", $0.coordinate.longitude) }.joined(separator: ",")),
+                        .init(name: "hourly", value: "precipitation,snowfall,wind_gusts_10m"),
+                        .init(name: "timezone", value: "UTC"), .init(name: "forecast_days", value: "3")]
+        guard let url = c.url, let result = try? await URLSession.shared.data(from: url),
+              let raw = try? JSONSerialization.jsonObject(with: result.0) else { return [] }
+        let list = (raw as? [[String: Any]]) ?? ((raw as? [String: Any]).map { [$0] } ?? [])
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd'T'HH:mm"; f.timeZone = TimeZone(identifier: "UTC")
+        var out: [Point] = []
+        for (p, loc) in zip(picked, list) {
+            guard let time = p.time, let hourly = loc["hourly"] as? [String: Any],
+                  let times = hourly["time"] as? [String] else { continue }
+            let dates = times.compactMap { f.date(from: $0) }
+            guard let i = dates.indices.min(by: { abs(dates[$0].timeIntervalSince(time)) < abs(dates[$1].timeIntervalSince(time)) }),
+                  abs(dates[i].timeIntervalSince(time)) < 5400 else { continue }
+            func v(_ k: String) -> Double { ((hourly[k] as? [Any])?[i] as? Double) ?? 0 }
+            out.append(Point(name: p.name, time: time, rain: v("precipitation"), snow: v("snowfall"), gust: v("wind_gusts_10m")))
+        }
+        return out
+    }
+    static func isSevere(_ p: Point) -> Bool { p.snow >= 0.5 || p.rain >= 4 || p.gust >= 80 }
+}
+
+struct RouteWeatherCard: View {
+    let points: [LegPoint]
+    @State private var forecast: [RouteWeather.Point] = []
+    @State private var loaded = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Météo le long du trajet", systemImage: "cloud.sun.rain.fill").font(.subheadline.weight(.semibold)).foregroundStyle(plusGold)
+            if forecast.isEmpty {
+                Text(loaded ? "Prévision disponible jusqu’à 3 jours avant le départ." : "Chargement…").font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(forecast) { p in
+                HStack {
+                    Text(plusHHmm(p.time)).font(.caption.weight(.semibold)).monospacedDigit().frame(width: 44, alignment: .leading)
+                    Text(p.name).font(.caption).lineLimit(1)
+                    Spacer()
+                    Image(systemName: p.snow > 0.1 ? "cloud.snow.fill" : (p.rain > 0.2 ? "cloud.rain.fill" : (p.gust >= 60 ? "wind" : "sun.max.fill")))
+                        .foregroundStyle(RouteWeather.isSevere(p) ? .orange : .secondary)
+                    Text(p.snow > 0.1 ? String(format: "%.1f cm", p.snow) : (p.rain > 0.2 ? String(format: "%.1f mm", p.rain) : (p.gust >= 60 ? "\(Int(p.gust)) km/h" : "sec")))
+                        .font(.caption).monospacedDigit().frame(width: 62, alignment: .trailing)
+                }
+            }
+            if forecast.contains(where: RouteWeather.isSevere) {
+                Text("⚠️ Intempéries possibles sur la ligne : risque de retard.").font(.caption.weight(.semibold)).foregroundStyle(.orange)
+            }
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 18))
+        .task { forecast = await RouteWeather.forecast(points); loaded = true }
+    }
+}
+
+@MainActor enum WeatherWatch {
+    private static let key = "nextstop.weatherAlerts"
+    private static var lastCheck = Date.distantPast
+    /// Trips in the next 24 h: one alert if snow, heavy rain or strong wind is forecast on the line.
+    static func check(_ tickets: [Ticket], now: Date) async {
+        guard now.timeIntervalSince(lastCheck) > 3 * 3600 else { return }
+        lastCheck = now
+        var sent = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+        for t in tickets where t.departure > now.timeIntervalSince1970 && t.departure < now.timeIntervalSince1970 + 24 * 3600 && !sent.contains(t.id) {
+            guard let schedule = try? await RailAPI.train(t.trainNumber, date: railServiceDate(t.departureDate)) else { continue }
+            let severe = await RouteWeather.forecast(legPoints(t, schedule: schedule)).filter(RouteWeather.isSevere)
+            guard let worst = severe.first else { continue }
+            sent.insert(t.id)
+            let c = UNMutableNotificationContent()
+            c.title = "🌨️ Intempéries sur ton trajet"
+            c.body = "Train \(t.trainNumber) : " + (worst.snow >= 0.5 ? "neige" : (worst.rain >= 4 ? "fortes pluies" : "vent fort")) + " prévu vers \(worst.name) à \(plusHHmm(worst.time)). Risque de retard."
+            c.userInfo = ["ticketID": t.id]
+            try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop.weather." + t.id, content: c, trigger: nil))
+        }
+        UserDefaults.standard.set(Array(sent.suffix(200)), forKey: key)
+    }
+}
+
+// MARK: - Notes de voyage
+
+@MainActor enum TripNotes {
+    private static var dir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("nextstop-notes", isDirectory: true)
+    }
+    static func text(_ id: String) -> String { (try? String(contentsOf: dir.appendingPathComponent(safe(id) + ".txt"), encoding: .utf8)) ?? "" }
+    static func photo(_ id: String) -> UIImage? { (try? Data(contentsOf: dir.appendingPathComponent(safe(id) + ".jpg"))).flatMap { UIImage(data: $0) } }
+    static func save(_ id: String, text: String) {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? text.write(to: dir.appendingPathComponent(safe(id) + ".txt"), atomically: true, encoding: .utf8)
+    }
+    static func save(_ id: String, photo: UIImage?) {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent(safe(id) + ".jpg")
+        if let photo, let data = photo.jpegData(compressionQuality: 0.8) { try? data.write(to: url) } else { try? FileManager.default.removeItem(at: url) }
+    }
+    private static func safe(_ id: String) -> String { String(id.map { $0.isLetter || $0.isNumber ? $0 : "_" }.prefix(120)) }
+}
+
+struct TripNotesCard: View {
+    let id: String
+    @State private var text = ""
+    @State private var photo: UIImage?
+    @State private var picking = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Notes de voyage", systemImage: "note.text").font(.subheadline.weight(.semibold)).foregroundStyle(plusGold)
+            TextField("Une note sur ce trajet…", text: $text, axis: .vertical)
+                .lineLimit(2...6).font(.subheadline)
+                .onChange(of: text) { _, value in TripNotes.save(id, text: value) }
+            if let photo {
+                Image(uiImage: photo).resizable().scaledToFill().frame(maxWidth: .infinity).frame(height: 180).clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(alignment: .topTrailing) {
+                        Button { self.photo = nil; TripNotes.save(id, photo: nil) } label: {
+                            Image(systemName: "xmark.circle.fill").font(.title3).padding(6)
+                        }.foregroundStyle(.white)
+                    }
+            }
+            Button { picking = true } label: { Label(photo == nil ? "Ajouter une photo" : "Changer la photo", systemImage: "camera") }
+                .font(.caption.weight(.semibold))
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 18))
+        .onAppear { text = TripNotes.text(id); photo = TripNotes.photo(id) }
+        .fullScreenCover(isPresented: $picking) {
+            CameraCapture { image in photo = image; TripNotes.save(id, photo: image) }.ignoresSafeArea()
+        }
     }
 }
