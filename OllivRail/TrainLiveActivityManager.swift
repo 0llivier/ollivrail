@@ -65,7 +65,7 @@ import WatchConnectivity
     /// (it used to be dropped, so a fresh ticket list could be ignored).
     private static var pending: [Ticket]?
     static func refresh(with tickets: [Ticket]) {
-        if !tickets.isEmpty { lastTickets = tickets; OllivRailServer.syncTrips(tickets); OfflineCache.prefetch(tickets) }
+        if !tickets.isEmpty { lastTickets = tickets; OllivRailServer.syncTrips(tickets); OfflineCache.prefetch(tickets); SpotlightIndex.update(tickets) }
         let list = tickets.isEmpty ? lastTickets : tickets
         guard !refreshing else { pending = list; return }
         refreshing = true
@@ -101,11 +101,13 @@ import WatchConnectivity
         for ticket in candidates { await show(ticket, now: now) }
         await ConnectionWatch.check(tickets, now: now, planBOnly: OllivRailServer.handlesAlerts)
         await TrafficWatch.check(tickets, now: now)
+        await FavoriteWatch.check(tickets, now: now)
         await WeatherWatch.check(tickets, now: now)
         await MorningBrief.plan(tickets, now: now)
         await FavoriteRoutes.refreshWidget()
         await MaxAlerts.check()
         await OfflinePack.prepare(tickets, now: now)
+        CloudSync.start(); CloudSync.push()
         MonthlyRecap.sendIfDue(now: now)
         if now.timeIntervalSince(lastFollowedCheck) > 600 { lastFollowedCheck = now; await FollowedTrains.check() }
         await updateWidget(tickets, now: now)
@@ -783,6 +785,11 @@ struct NextStopShortcuts: AppShortcutsProvider {
                               "Mon train est-il en retard \(.applicationName)",
                               "Quel est mon retard sur \(.applicationName)"],
                     shortTitle: "Retard", systemImageName: "clock.badge.exclamationmark")
+        AppShortcut(intent: SleepModeIntent(),
+                    phrases: ["Active le mode sommeil \(.applicationName)",
+                              "Je dors dans le train \(.applicationName)",
+                              "Réveille-moi avant l’arrivée \(.applicationName)"],
+                    shortTitle: "Mode sommeil", systemImageName: "bed.double.fill")
         AppShortcut(intent: OnBoardIntent(),
                     phrases: ["Je suis à bord \(.applicationName)",
                               "Je monte dans le train \(.applicationName)"],

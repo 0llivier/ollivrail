@@ -254,6 +254,7 @@ struct TicketDetail: View {
                             if let barcode {
                                 Image(uiImage: barcode).resizable().interpolation(.none).scaledToFit()
                                     .frame(maxWidth: .infinity).padding(12)
+                                    .codeGuarded()
                             } else {
                                 Label("Code indisponible", systemImage: "qrcode").padding(.vertical, 50)
                             }
@@ -299,6 +300,11 @@ struct TicketDetail: View {
                     if ticket.hasBarcode && ticket.arrivalDate > Date() { AddTicketToWallet(ticket: ticket) }
                     TripExtrasCard(ticket: ticket)
                     ConnectionCard(ticket: ticket)
+                    if ticket.arrivalDate > Date() {
+                        CalendarAddButton(ticket: ticket)
+                        ComfortCard(ticket: ticket)
+                        AccessibleStationCard(station: ticket.origin)
+                    }
                     TicketRailCards(ticket: ticket)
                     TicketPlusCards(ticket: ticket)
                     Button { trainDetails = true } label: {
@@ -1394,6 +1400,7 @@ struct TicketScanView: View {
                 }
                 Spacer(minLength: 0)
                 Image(uiImage: image).resizable().interpolation(.none).scaledToFit()
+                    .codeGuarded()
                     .frame(maxWidth: 420).padding(8)
                 Spacer(minLength: 0)
                 HStack(spacing: 28) {
@@ -1508,6 +1515,7 @@ struct TripExtrasCard: View {
     @State private var copied = false
     @State private var g30Done = false
     @State private var g30Dossier = false
+    @State private var sharedTrips = Set(UserDefaults.standard.stringArray(forKey: "nextstop.sharedTrips") ?? [])
 
     private var dayText: String {
         let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR"); f.timeZone = TimeZone(identifier: "Europe/Paris")
@@ -1561,12 +1569,25 @@ struct TripExtrasCard: View {
                         let link = await OllivRailServer.shareLink(tripID: ticket.id)
                         sharing = false
                         if let link {
-                            shareItem = ShareItem(text: "Suis mon trajet en direct (\(ticket.origin) → \(ticket.destination)) : \(link.absoluteString)")
+                            shareItem = ShareItem(text: "Suis mon trajet en direct (\(ticket.origin) → \(ticket.destination)) : \(link.absoluteString) — le suivi s’arrête tout seul à mon arrivée.")
+                            sharedTrips.insert(ticket.id)
+                            UserDefaults.standard.set(Array(sharedTrips), forKey: "nextstop.sharedTrips")
                         } else { shareError = true }
                     }
                 } label: {
                     row("Partager mon trajet en direct", "location.fill.viewfinder", busy: sharing)
                 }.buttonStyle(.plain).disabled(sharing)
+                if sharedTrips.contains(ticket.id) {
+                    Button {
+                        Task {
+                            if await OllivRailServer.stopShare(tripID: ticket.id) {
+                                sharedTrips.remove(ticket.id)
+                                UserDefaults.standard.set(Array(sharedTrips), forKey: "nextstop.sharedTrips")
+                            }
+                        }
+                    } label: { row("Arrêter le partage maintenant", "location.slash", busy: false) }
+                    .buttonStyle(.plain)
+                }
             }
             if let delay = g30Delay {
                 VStack(alignment: .leading, spacing: 10) {

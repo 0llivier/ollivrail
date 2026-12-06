@@ -71,6 +71,12 @@ import ActivityKit
         return URL(string: link)
     }
 
+    /// Stops sharing a trip at once (the link shows « Trajet terminé »).
+    static func stopShare(tripID: String) async -> Bool {
+        guard let deviceToken else { return false }
+        return await call("POST", "v1/share/stop", ["deviceToken": deviceToken, "tripId": tripID])
+    }
+
     static func didReceive(deviceToken data: Data) {
         deviceToken = data.map { String(format: "%02x", $0) }.joined()
         Task { await register() }

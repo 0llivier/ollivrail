@@ -265,7 +265,15 @@ enum TicketImportCodec {
         return try importDocument(data, originalName: url.lastPathComponent)
     }
 
-    func exportData() throws -> Data { try TicketImportCodec.export(tickets) }
+    func exportData(includingCodes: Bool = true) throws -> Data {
+        guard !includingCodes else { return try TicketImportCodec.export(tickets) }
+        return try TicketImportCodec.export(tickets.map { t in
+            Ticket(id: t.id, barcodePNG: "", source: t.source, trainLabel: t.trainLabel, fareName: t.fareName,
+                   trainNumber: t.trainNumber, destination: t.destination, origin: t.origin, comfortClass: t.comfortClass,
+                   fareConditions: t.fareConditions, priceLabel: t.priceLabel, passenger: t.passenger, seat: t.seat,
+                   coach: t.coach, seatDescription: t.seatDescription, departure: t.departure, arrival: t.arrival)
+        })
+    }
     func documentURL(_ document: TicketDocument) -> URL? {
         // Even a hand-edited manifest cannot cause paths outside Documents to be opened.
         guard document.filename == URL(fileURLWithPath: document.filename).lastPathComponent,

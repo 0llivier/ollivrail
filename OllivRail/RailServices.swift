@@ -1003,6 +1003,9 @@ struct TripJournalDetail: View {
                     if let data = entry.dataMB, data > 0 { GridRow { Text("Wi-Fi").foregroundStyle(.secondary); Text("\(Int(data.rounded())) Mo") } }
                 }.font(.subheadline)
                 TripNotesCard(id: entry.id)
+                ReplayButton(entry: entry)
+                    .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RailTheme.card, in: RoundedRectangle(cornerRadius: 18))
                 if entry.speeds.count > 1 {
                     Text("Vitesse").font(.headline)
                     Chart(entry.speeds.indices, id: \.self) { i in

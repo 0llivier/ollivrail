@@ -22,7 +22,7 @@
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
-		<false/>
+		<true/>
 		<key>UISceneConfigurations</key>
 		<dict/>
 	</dict>
@@ -42,6 +42,8 @@
 	<string>NextStop vous réveille avant votre gare si vous dormez dans le train, même en mode silencieux.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>NextStop ajoute vos trajets à un calendrier « NextStop » et le met à jour en cas d’échange ou d’annulation.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Face ID protège l’affichage des codes de tes billets et tes sauvegardes.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>La caméra sert à la vue « par la fenêtre » et à scanner un billet papier.</string>
 	<key>UIBackgroundModes</key>

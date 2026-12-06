@@ -1,3 +1,4 @@
+import CoreSpotlight
 import EventKit
 import SwiftUI
 import Network
@@ -62,6 +63,12 @@ enum RailTheme {
                 .toggleStyle(SwitchToggleStyle(tint: RailTheme.switchTint))
                 .environment(\.locale, Locale(identifier: "fr_FR"))
         }
+        // Mac: a separate window for a station's departure board (Fenêtre › Tableau des départs, ⌘⇧D).
+        WindowGroup("Tableau des départs", id: "board") {
+            DepartureBoardWindow().environmentObject(store).environmentObject(liveJourney)
+                .background(RailTheme.background).preferredColorScheme(.dark).tint(RailTheme.accent)
+                .environment(\.locale, Locale(identifier: "fr_FR"))
+        }
     }
 }
 
@@ -86,6 +93,20 @@ struct MainView: View {
     @State private var tab: RailTab = .home
     @ObservedObject private var network = NetworkStatus.shared
     @State private var account = false
+    @Environment(\.openWindow) private var openWindow
+    private var isMac: Bool { ProcessInfo.processInfo.isMacCatalystApp }
+    private var tabContent: some View {
+        Group {
+            switch tab {
+            case .home: HomeView()
+            case .tickets: TicketsView()
+            case .onway: OnWayWorkspace()
+            case .map: LiveTrainsMapView()
+            case .train: TrainSearchView()
+            case .station: StationsView()
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
     var body: some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
@@ -113,16 +134,34 @@ struct MainView: View {
                 Button { account = true } label: { Image(systemName: "person.crop.circle").font(.title2) }
                     .accessibilityLabel("Compte NextStop")
             }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 8)
-            Group {
-                switch tab {
-                case .home: HomeView()
-                case .tickets: TicketsView()
-                case .onway: OnWayWorkspace()
-                case .map: LiveTrainsMapView()
-                case .train: TrainSearchView()
-                case .station: StationsView()
+            if isMac {
+                // Mac: sidebar on the left, content on the right; ⌘1…⌘6 switch sections.
+                HStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(RailTab.allCases.enumerated()), id: \.element) { index, item in
+                            Button { tab = item } label: {
+                                Label(item.rawValue, systemImage: item.icon).frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 12).padding(.vertical, 9)
+                                    .background(tab == item ? Color.white.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 9))
+                            }
+                            .buttonStyle(.plain)
+                            .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+                        }
+                        Divider().padding(.vertical, 6)
+                        Button { openWindow(id: "board") } label: {
+                            Label("Tableau des départs", systemImage: "rectangle.split.3x1").padding(.horizontal, 12)
+                        }.buttonStyle(.plain).keyboardShortcut("d", modifiers: [.command, .shift])
+                        Button { TrainLiveActivityManager.refresh(with: store.tickets) } label: {
+                            Label("Actualiser", systemImage: "arrow.clockwise").padding(.horizontal, 12)
+                        }.buttonStyle(.plain).keyboardShortcut("r", modifiers: .command)
+                        Spacer()
+                    }
+                    .padding(10).frame(width: 230)
+                    .background(RailTheme.card)
+                    tabContent
                 }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+            tabContent
             HStack(spacing: 0) {
                 ForEach(RailTab.allCases, id: \.self) { item in
                     Button { if tab != item { RailHaptics.selection(); tab = item } } label: {
@@ -137,6 +176,12 @@ struct MainView: View {
             }.padding(5).background(RailTheme.card, in: Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.10)))
                 .padding(.horizontal, 18).padding(.bottom, 4)
+            }
+        }
+        .onContinueUserActivity(CSSearchableItemActionType) { activity in
+            // Spotlight: open the trip that was tapped.
+            if let id = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
+               let url = URL(string: "ollivrail://trip/" + id) { store.handleDeepLink(url) }
         }
         .foregroundStyle(RailTheme.ink)
         .background(RailTheme.background.ignoresSafeArea())
@@ -220,6 +265,9 @@ struct AccountView: View {
     @AppStorage("nextstop.arrivalAlertMinutes") private var arrivalMinutes = 5
     @AppStorage("nextstop.bookingReminder") private var bookingReminder = true
     @AppStorage("nextstop.connectionAlerts.on") private var connectionAlerts = true
+    @AppStorage(CodeGuard.key) private var protectCodes = true
+    @AppStorage("nextstop.favoriteWatch") private var favoriteWatch = true
+    @AppStorage("nextstop.icloud") private var icloud = true
     var body: some View {
         NavigationStack {
             List {
@@ -259,8 +307,12 @@ struct AccountView: View {
                 Section("Mes voyages") {
                     NavigationLink { TripJournalView() } label: { Label("Journal de mes trajets", systemImage: "book.closed") }
                     NavigationLink { TravelStatsView() } label: { Label("Mes statistiques de voyage", systemImage: "chart.bar.xaxis") }
+                    NavigationLink { PassportView() } label: { Label("Passeport ferroviaire", systemImage: "seal") }
+                    NavigationLink { LivingMapView() } label: { Label("Carte vivante de mes voyages", systemImage: "map") }
                     NavigationLink { Journey3DView() } label: { Label("Mes voyages en 3D", systemImage: "globe.europe.africa") }
                     NavigationLink { BadgesView() } label: { Label("Badges et CO₂ évité", systemImage: "rosette") }
+                    NavigationLink { G30ClaimsView() } label: { Label("Mes demandes G30", systemImage: "eurosign.circle") }
+                    NavigationLink { YearReportView() } label: { Label("Bilan annuel et dépenses", systemImage: "chart.pie") }
                 }
                 Section("Outils") {
                     NavigationLink { TripSearchView() } label: { Label("Rechercher un trajet", systemImage: "magnifyingglass") }
@@ -278,6 +330,7 @@ struct AccountView: View {
                     .onChange(of: arrivalMinutes) { _, _ in OllivRailServer.syncTrips(TrainLiveActivityManager.lastTickets) }
                     Toggle(isOn: $stopAlerts) { Label("Alerte 5 min avant chaque arrêt", systemImage: "mappin.and.ellipse") }
                     Toggle(isOn: $connectionAlerts) { Label("Correspondance en danger et plan B", systemImage: "arrow.triangle.branch") }
+                    Toggle(isOn: $favoriteWatch) { Label("Perturbations sur mes trajets favoris", systemImage: "star.circle") }
                     Toggle(isOn: $leaveReminder) { Label("Me prévenir quand partir à la gare", systemImage: "figure.walk.departure") }
                         .onChange(of: leaveReminder) { _, on in if on { LeaveReminder.requestPermission() } }
                     Toggle(isOn: $morningBrief) { Label("Résumé du matin les jours de train", systemImage: "sun.horizon") }
@@ -315,6 +368,14 @@ struct AccountView: View {
                                               set: { UserDefaults.standard.set($0, forKey: "nextstop.theme") })) {
                         ForEach(AppTheme.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     } label: { Label("Thème", systemImage: "paintpalette") }
+                }
+                Section {
+                    Toggle(isOn: $protectCodes) { Label("Protéger les codes avec Face ID", systemImage: "faceid") }
+                        .onChange(of: protectCodes) { _, _ in CodeGuard.shared.lock() }
+                    NavigationLink { BackupView() } label: { Label("Sauvegarde et restauration", systemImage: "externaldrive.badge.icloud") }
+                    Toggle(isOn: $icloud) { Label("Synchroniser avec iCloud (iPhone et Mac)", systemImage: "icloud") }
+                } header: { Text("Confidentialité et sauvegarde") } footer: {
+                    Text("Les codes sont masqués dès que l’app passe en arrière-plan, puis affichés après Face ID. iCloud synchronise favoris, notes, alertes, demandes G30 et réglages ; les connexions aux comptes SNCF restent sur chaque appareil.")
                 }
                 Section("Assistance") {
                     NavigationLink { DiagnosticView() } label: { Label("Diagnostic", systemImage: "stethoscope") }

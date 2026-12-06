@@ -24,6 +24,7 @@ struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                MomentCard()
                 RailCard {
                     VStack(spacing: 14) {
                         stationButton("Départ", station: origin, icon: "scope", isOrigin: true)

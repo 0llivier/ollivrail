@@ -32,11 +32,15 @@ private func careHHmm(_ date: Date) -> String {
 
     private static let bigStations = ["paris", "lyon part", "lyon perrache", "marseille", "lille", "bordeaux", "montpellier",
                                       "toulouse", "nantes", "strasbourg", "rennes", "nice", "marne la vallee", "aeroport"]
+    nonisolated static let stepFreeKey = "nextstop.stepFree"
     /// Estimated walk between the two platforms: same platform 2 min, otherwise 5 min, 8 min in a large station.
+    /// Step-free (lifts, ramps): 60 % longer plus 3 min.
     static func walkMinutes(station: String, arrivalPlatform: String?, departurePlatform: String?) -> Int {
-        if let a = arrivalPlatform, let d = departurePlatform, a.lowercased() == d.lowercased() { return 2 }
-        let key = station.searchKey
-        return bigStations.contains { key.contains($0.searchKey) } ? 8 : 5
+        let base: Int
+        if let a = arrivalPlatform, let d = departurePlatform, a.lowercased() == d.lowercased() { base = 2 }
+        else { let key = station.searchKey; base = bigStations.contains { key.contains($0.searchKey) } ? 8 : 5 }
+        guard UserDefaults.standard.bool(forKey: stepFreeKey), base > 2 else { return base }
+        return Int((Double(base) * 1.6).rounded()) + 3
     }
 
     struct Status {
@@ -315,7 +319,7 @@ struct G30DossierView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var reason: String?
     @State private var copied = false
-    @State private var done = false
+    @State private var claim: G30Claim?
     private static let formURL = URL(string: "https://www.sncf-voyageurs.com/fr/contactez-nous/en-cas-de-retard/tgv-inoui-intercites/")!
 
     private var isG30Train: Bool { ticket.trainLabel.range(of: "inoui|intercit", options: [.regularExpression, .caseInsensitive]) != nil }
@@ -392,20 +396,201 @@ struct G30DossierView: View {
                     ShareLink(item: dossier) { Label("Partager le dossier", systemImage: "square.and.arrow.up") }
                     Link(destination: Self.formURL) { Label("Ouvrir le formulaire G30", systemImage: "arrow.up.right.square") }
                     Link(destination: URL(string: "https://www.sncf-connect.com/app/trips")!) { Label("Ou passer par SNCF Connect (Mes voyages)", systemImage: "arrow.up.right") }
-                    Toggle(isOn: Binding(get: { done }, set: { done = $0; TripSummary.setG30Done(ticket.id, $0) })) {
-                        Label("Demande faite (plus de rappels)", systemImage: "checkmark.seal")
-                    }
                 }
+                if let claim { G30TrackingSection(claim: claim) }
             }
             .navigationTitle("Dossier G30")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Fermer") { dismiss() } } }
             .task {
-                done = TripSummary.isG30Done(ticket.id)
                 if let live = try? await LiveRailService.trainDisruptions(number: ticket.trainNumber, date: ticket.departureDate) {
                     reason = live.summary.primaryMessage
                 }
+                claim = G30Claims.upsert(ticket: ticket, delay: delay, dossier: dossier)
             }
         }
+    }
+}
+
+// MARK: - Suivi des demandes G30
+
+struct G30Claim: Codable, Identifiable {
+    enum Status: String, Codable, CaseIterable, Identifiable {
+        case toSend = "À envoyer", sent = "Envoyée", accepted = "Acceptée", paid = "Payée", refused = "Refusée"
+        var id: String { rawValue }
+        var icon: String {
+            switch self {
+            case .toSend: return "tray"
+            case .sent: return "paperplane"
+            case .accepted: return "checkmark.seal"
+            case .paid: return "eurosign.circle.fill"
+            case .refused: return "xmark.octagon"
+            }
+        }
+    }
+    var id: String            // ticket id
+    var train: String
+    var route: String
+    var travelDate: Date
+    var delay: Int
+    var status: Status = .toSend
+    var sentAt: Date?
+    var amount: Double?       // received, in euros
+    var reference: String = ""
+    var dossier: String = ""
+}
+
+@MainActor enum G30Claims {
+    private static let key = "nextstop.g30Claims"
+    static func all() -> [G30Claim] {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
+        return ((try? JSONDecoder().decode([G30Claim].self, from: data)) ?? []).sorted { $0.travelDate > $1.travelDate }
+    }
+    static func get(_ id: String) -> G30Claim? { all().first { $0.id == id } }
+    static func save(_ claim: G30Claim) {
+        var list = all().filter { $0.id != claim.id }
+        list.append(claim)
+        if let data = try? JSONEncoder().encode(list) { UserDefaults.standard.set(data, forKey: key) }
+        // « Envoyée » or later: no more reminders.
+        TripSummary.setG30Done(claim.id, claim.status != .toSend)
+    }
+    static func upsert(ticket: Ticket, delay: Int, dossier: String) -> G30Claim {
+        var c = get(ticket.id) ?? G30Claim(id: ticket.id, train: ticket.trainNumber, route: "\(ticket.origin) → \(ticket.destination)",
+                                           travelDate: ticket.departureDate, delay: delay)
+        c.delay = delay; c.dossier = dossier
+        if TripSummary.isG30Done(ticket.id), c.status == .toSend { c.status = .sent }
+        save(c)
+        return c
+    }
+    static var totalReceived: Double { all().compactMap(\.amount).reduce(0, +) }
+}
+
+/// Tracking block inside the G30 dossier: status, date sent, reference, amount received.
+struct G30TrackingSection: View {
+    @State var claim: G30Claim
+    var body: some View {
+        Section {
+            Picker("Statut", selection: $claim.status) {
+                ForEach(G30Claim.Status.allCases) { Label($0.rawValue, systemImage: $0.icon).tag($0) }
+            }
+            if claim.status != .toSend {
+                DatePicker("Envoyée le", selection: Binding(get: { claim.sentAt ?? Date() }, set: { claim.sentAt = $0 }), displayedComponents: .date)
+                TextField("Référence du dossier SNCF", text: $claim.reference)
+            }
+            if claim.status == .paid || claim.status == .accepted {
+                TextField("Montant reçu (€)", value: $claim.amount, format: .number.precision(.fractionLength(2)))
+                    .keyboardType(.decimalPad)
+            }
+        } header: { Text("Suivi de la demande") }
+        .onChange(of: claim.status) { _, s in
+            if s != .toSend, claim.sentAt == nil { claim.sentAt = Date() }
+            G30Claims.save(claim)
+        }
+        .onChange(of: claim.reference) { _, _ in G30Claims.save(claim) }
+        .onChange(of: claim.amount) { _, _ in G30Claims.save(claim) }
+        .onChange(of: claim.sentAt) { _, _ in G30Claims.save(claim) }
+    }
+}
+
+/// All claims, with their dossier one tap away.
+struct G30ClaimsView: View {
+    @State private var claims: [G30Claim] = []
+    @State private var open: G30Claim?
+    var body: some View {
+        List {
+            if claims.isEmpty {
+                Text("Aucune demande pour l’instant. Un dossier est proposé sur le billet dès 30 min de retard à l’arrivée.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Section {
+                    LabeledContent("Demandes", value: "\(claims.count)")
+                    LabeledContent("En attente", value: "\(claims.filter { $0.status == .toSend || $0.status == .sent }.count)")
+                    LabeledContent("Reçu au total", value: G30Claims.totalReceived.formatted(.currency(code: "EUR").locale(Locale(identifier: "fr_FR"))))
+                }
+                Section("Demandes") {
+                    ForEach(claims) { c in
+                        Button { open = c } label: {
+                            HStack {
+                                Image(systemName: c.status.icon).foregroundStyle(careGold).frame(width: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Train \(c.train) · \(c.travelDate.formatted(date: .abbreviated, time: .omitted))").font(.subheadline.weight(.semibold))
+                                    Text("\(c.route) · +\(c.delay) min").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(c.amount.map { $0.formatted(.currency(code: "EUR").locale(Locale(identifier: "fr_FR"))) } ?? c.status.rawValue)
+                                    .font(.caption.bold())
+                            }
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .navigationTitle("Mes demandes G30")
+        .onAppear { claims = G30Claims.all() }
+        .sheet(item: $open, onDismiss: { claims = G30Claims.all() }) { c in
+            NavigationStack {
+                List {
+                    Section("Dossier") { Text(c.dossier.isEmpty ? "Dossier non enregistré." : c.dossier).font(.callout.monospaced()).textSelection(.enabled) }
+                    G30TrackingSection(claim: c)
+                    if !c.dossier.isEmpty { ShareLink(item: c.dossier) { Label("Partager le dossier", systemImage: "square.and.arrow.up") } }
+                }
+                .navigationTitle("Train \(c.train)").navigationBarTitleDisplayMode(.inline)
+            }
+        }
+    }
+}
+
+// MARK: - Trajets favoris surveillés (même sans billet)
+
+@MainActor enum FavoriteWatch {
+    private static let key = "nextstop.favoriteWatch.sent"
+    private static var lastCheck = Date.distantPast
+    static var enabled: Bool { UserDefaults.standard.object(forKey: "nextstop.favoriteWatch") as? Bool ?? true }
+
+    /// Every 30 min between 6 h and 22 h: trains of the next 3 h on each favourite route
+    /// that are cancelled or 15 min late or more, plus strikes and works announced for the day.
+    static func check(_ tickets: [Ticket], now: Date) async {
+        guard enabled, now.timeIntervalSince(lastCheck) > 1800 else { return }
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: "Europe/Paris")!
+        let hour = cal.component(.hour, from: now)
+        guard hour >= 6, hour < 22 else { return }
+        lastCheck = now
+        let routes = FavoriteRoutes.all()
+        guard !routes.isEmpty else { return }
+        var sent = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+        let owned = Set(tickets.map(\.trainNumber))
+        let day = railServiceDate(now)
+        for route in routes {
+            // Announced strikes / works on the route's stations (once a day).
+            for item in await SNCFTrafficInfo.announced(for: [route.from.name, route.to.name], on: now).prefix(1) {
+                let id = "fav|" + route.id + "|" + item.id
+                guard sent.insert(id).inserted else { continue }
+                await notify(title: (item.isWorks ? "🚧 " : "⚠️ ") + "\(route.from.name) → \(route.to.name)",
+                             body: item.title + (item.text.isEmpty ? "" : " — " + String(item.text.prefix(140))), id: id)
+            }
+            guard let r = try? await LiveRailService.itineraries(origin: route.from, destination: route.to, date: now) else { continue }
+            let trains = Set(r.itineraries.filter { it in
+                guard let dep = it.legs.first?.departureDate else { return false }
+                return dep > now && dep < now.addingTimeInterval(3 * 3600)
+            }.flatMap { $0.legs.map(\.trainNo) }).subtracting(owned)
+            guard !trains.isEmpty,
+                  let board = try? await LiveRailService.stationDisruptions(stationCode: route.from.id, date: now) else { continue }
+            for d in board.disruptions where trains.contains(d.trainNo) {
+                let delay = Int((d.stationImpact?.departureDelayMin ?? d.impactedStops?.compactMap(\.departureDelayMin).max() ?? 0).rounded())
+                guard d.isCancelled || delay >= 15 else { continue }
+                let id = "fav|" + day + "|" + d.trainNo + (d.isCancelled ? "|x" : "|\(delay / 15)")
+                guard sent.insert(id).inserted else { continue }
+                await notify(title: "Trajet favori · \(route.from.name) → \(route.to.name)",
+                             body: "Train \(d.trainNo) " + (d.isCancelled ? "supprimé" : "en retard de \(delay) min") + (d.motif.map { " (\($0))" } ?? "") + ".",
+                             id: id)
+            }
+        }
+        UserDefaults.standard.set(Array(sent.suffix(400)), forKey: key)
+    }
+
+    private static func notify(title: String, body: String, id: String) async {
+        let c = UNMutableNotificationContent()
+        c.title = title; c.body = body; c.sound = .default
+        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop." + id, content: c, trigger: nil))
     }
 }

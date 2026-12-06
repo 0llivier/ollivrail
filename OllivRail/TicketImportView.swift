@@ -30,6 +30,7 @@ struct TicketImportView: View {
     @State private var previewURL: URL?
     @State private var isImporting = false
     @State private var account: TicketAccountProvider?
+    @State private var exportCodes = false
 
     var body: some View {
         NavigationStack {
@@ -62,13 +63,18 @@ struct TicketImportView: View {
                     Button { scanning = true } label: { Label("Scanner un billet papier (appareil photo)", systemImage: "camera") }
                 }
                 Section("Sauvegarder mes billets") {
+                    Toggle("Inclure les codes des billets", isOn: $exportCodes)
                     Button {
-                        do {
-                            exportedDocument = TicketJSONDocument(data: try library.exportData())
-                            exporter = true
-                        } catch { notice = error.localizedDescription }
+                        Task {
+                            if exportCodes { guard await CodeGuard.shared.unlock(reason: "Exporter tes billets avec leurs codes") else { return } }
+                            do {
+                                exportedDocument = TicketJSONDocument(data: try library.exportData(includingCodes: exportCodes))
+                                exporter = true
+                            } catch { notice = error.localizedDescription }
+                        }
                     } label: { Label("Exporter les billets en JSON", systemImage: "square.and.arrow.up") }
-                    Text("L’export contient les informations et les codes des billets. Les PDF et images ajoutés restent des documents séparés.")
+                    Text(exportCodes ? "L’export contiendra les codes des billets : toute personne qui a le fichier peut les présenter. Pour changer d’appareil, préfère la sauvegarde chiffrée (Mon espace › Sauvegarde)."
+                                     : "Les codes des billets sont exclus. Les PDF et images ajoutés restent des documents séparés.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if !library.documents.isEmpty {
