@@ -884,6 +884,7 @@ struct CameraCapture: UIViewControllerRepresentable {
     }
 
     /// Re-planned at each update with the latest arrival time: gentle at -15 min,
+    /// (silent when the Apple Watch has armed its haptic alarm),
     /// firmer at -10, then « réveille-toi » at -5 (relayed with taps on the Apple Watch),
     /// and at arrival « as-tu bien tout pris ? ».
     static func plan(ticket: Ticket, arrival: Date, now: Date) {
@@ -898,7 +899,9 @@ struct CameraCapture: UIViewControllerRepresentable {
                 guard fire > now.addingTimeInterval(5) else { continue }
                 let c = UNMutableNotificationContent()
                 c.title = title; c.body = body
-                c.sound = minutes == 5 ? .defaultCritical : .default
+                // Apple Watch alarm armed: silent on the iPhone, the watch wakes with taps only.
+                let watch = WatchSync.watchAlarmArmed(for: arrival)
+                c.sound = watch ? nil : (minutes == 5 ? .defaultCritical : .default)
                 c.interruptionLevel = .timeSensitive
                 c.userInfo = ["ticketID": ticket.id]
                 center.add(UNNotificationRequest(identifier: "nextstop.sleep.\(ticket.id).\(minutes)", content: c,

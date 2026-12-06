@@ -102,6 +102,7 @@ import WatchConnectivity
         await MorningBrief.plan(tickets, now: now)
         await FavoriteRoutes.refreshWidget()
         await MaxAlerts.check()
+        await OfflinePack.prepare(tickets, now: now)
         MonthlyRecap.sendIfDue(now: now)
         if now.timeIntervalSince(lastFollowedCheck) > 600 { lastFollowedCheck = now; await FollowedTrains.check() }
         await updateWidget(tickets, now: now)
@@ -112,6 +113,7 @@ import WatchConnectivity
 
     /// Next train for the home-screen widget (live platform and delay in the last 3 h).
     private static var lastWidgetSnapshot: NextTrainSnapshot?
+    private static var lastWake: Date?
     private static func updateWidget(_ tickets: [Ticket], now: Date) async {
         let next = tickets
             .filter { $0.arrival > now.timeIntervalSince1970 && !$0.trainNumber.isEmpty }
@@ -140,8 +142,11 @@ import WatchConnectivity
             }
         }
         var compared = snapshot; compared.updatedAt = lastWidgetSnapshot?.updatedAt ?? now
-        guard compared != lastWidgetSnapshot else { return }
-        WatchSync.send(snapshot, ticket: next)
+        let wake: Date? = SleepMode.isOn(next.id)
+            ? next.arrivalDate.addingTimeInterval(Double(snapshot.arrivalDelay ?? snapshot.delayMinutes) * 60) : nil
+        guard compared != lastWidgetSnapshot || wake != lastWake else { return }
+        lastWake = wake
+        WatchSync.send(snapshot, ticket: next, wake: wake)
         NextTrainSnapshot.save(snapshot)
         lastWidgetSnapshot = snapshot
         WidgetCenter.shared.reloadAllTimelines()
@@ -382,6 +387,12 @@ import WatchConnectivity
             state.departureDelayMinutes = Int((originDelay ?? live.summary.maxDelayMin ?? 0).rounded())
             if let destinationDelay { state.delayMinutes = Int(destinationDelay.rounded()) }
             state.status = live.summary.primaryMessage
+            OfflinePack.recordLive(ticket.id, delay: state.delayMinutes, departureDelay: state.departureDelayMinutes, now: now)
+        } else if let pack = OfflinePack.load(ticket.id), pack.lastLive != nil {
+            // No network (tunnel, white zone): last known delay, and the next stop
+            // estimated from the timetable until live data returns.
+            state.delayMinutes = pack.lastDelay
+            state.departureDelayMinutes = pack.lastDepartureDelay
         }
     }
 }
@@ -1212,9 +1223,12 @@ struct DelayIntent: AppIntent {
     private var activated = false
     private var pending: [String: Any]?
 
-    static func send(_ snapshot: NextTrainSnapshot?, ticket: Ticket?) {
+    static func send(_ snapshot: NextTrainSnapshot?, ticket: Ticket?, wake: Date? = nil) {
         guard WCSession.isSupported() else { return }
         var context: [String: Any] = ["sentAt": Date().timeIntervalSince1970]
+        // « Je dors » : arrival time for the watch's silent haptic alarm (0 = none).
+        context["wake"] = wake?.timeIntervalSinceReferenceDate ?? 0
+        if let ticket, wake != nil { context["wakeStop"] = ticket.destination }
         if let s = snapshot {
             let trip: [String: Any?] = ["label": s.trainLabel, "origin": s.origin, "destination": s.destination,
                                         "departure": s.departure.timeIntervalSinceReferenceDate, "arrival": s.arrival.timeIntervalSinceReferenceDate,
@@ -1259,4 +1273,17 @@ struct DelayIntent: AppIntent {
     }
     nonisolated func sessionDidBecomeInactive(_ session: WCSession) {}
     nonisolated func sessionDidDeactivate(_ session: WCSession) { session.activate() }
+
+    /// The watch confirms its haptic alarm is armed for this arrival (0 = none).
+    nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
+        guard let armed = userInfo["wakeArmed"] as? Double else { return }
+        UserDefaults.standard.set(armed, forKey: WatchSync.armedKey)
+    }
+    nonisolated static let armedKey = "nextstop.watchWakeArmed"
+    /// True when the watch has armed its alarm for an arrival close to `arrival`.
+    static func watchAlarmArmed(for arrival: Date) -> Bool {
+        let armed = UserDefaults.standard.double(forKey: armedKey)
+        guard armed > 0 else { return false }
+        return abs(Date(timeIntervalSinceReferenceDate: armed).timeIntervalSince(arrival)) < 4 * 60
+    }
 }

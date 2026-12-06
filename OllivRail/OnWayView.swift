@@ -116,6 +116,7 @@ struct OnWayWorkspace: View {
                 topPanel
                 if let trip = currentTicket, trip.departure <= clock.timeIntervalSince1970 + 60, trip.arrival >= clock.timeIntervalSince1970 - 1800 {
                     TripProgressCard(ticket: trip)
+                    OfflineTripCard(ticket: trip)
                 }
                 OnboardPortalCard()
                 if tracker.isRunning { runningBar }
