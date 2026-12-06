@@ -219,6 +219,7 @@ struct AccountView: View {
     @AppStorage("nextstop.autoOnboard") private var autoOnboard = true
     @AppStorage("nextstop.arrivalAlertMinutes") private var arrivalMinutes = 5
     @AppStorage("nextstop.bookingReminder") private var bookingReminder = true
+    @AppStorage("nextstop.connectionAlerts.on") private var connectionAlerts = true
     var body: some View {
         NavigationStack {
             List {
@@ -255,35 +256,46 @@ struct AccountView: View {
                         Label("Importer ou exporter des billets", systemImage: "square.and.arrow.down").font(.subheadline)
                     }
                 }
+                Section("Mes voyages") {
+                    NavigationLink { TripJournalView() } label: { Label("Journal de mes trajets", systemImage: "book.closed") }
+                    NavigationLink { TravelStatsView() } label: { Label("Mes statistiques de voyage", systemImage: "chart.bar.xaxis") }
+                    NavigationLink { Journey3DView() } label: { Label("Mes voyages en 3D", systemImage: "globe.europe.africa") }
+                    NavigationLink { BadgesView() } label: { Label("Badges et CO₂ évité", systemImage: "rosette") }
+                }
+                Section("Outils") {
+                    NavigationLink { TripSearchView() } label: { Label("Rechercher un trajet", systemImage: "magnifyingglass") }
+                    NavigationLink { PunctualityView() } label: { Label("Ponctualité d’un train", systemImage: "chart.line.uptrend.xyaxis") }
+                    NavigationLink { FollowedTrainsView() } label: { Label("Suivre le train d’un proche", systemImage: "person.2.wave.2") }
+                }
+                Section("MAX JEUNE") {
+                    NavigationLink { MaxPlannerView() } label: { Label("Places MAX JEUNE et alertes", systemImage: "ticket") }
+                    Toggle(isOn: $bookingReminder) { Label("Me rappeler de réserver mes trajets habituels", systemImage: "calendar.badge.exclamationmark") }
+                }
                 Section {
-                    NavigationLink { TripJournalView() } label: {
-                        Label("Journal de mes trajets", systemImage: "book.closed")
+                    Picker(selection: $arrivalMinutes) {
+                        Text("5 min").tag(5); Text("10 min").tag(10); Text("15 min").tag(15)
+                    } label: { Label("Rappel avant l’arrivée", systemImage: "bell.badge") }
+                    .onChange(of: arrivalMinutes) { _, _ in OllivRailServer.syncTrips(TrainLiveActivityManager.lastTickets) }
+                    Toggle(isOn: $stopAlerts) { Label("Alerte 5 min avant chaque arrêt", systemImage: "mappin.and.ellipse") }
+                    Toggle(isOn: $connectionAlerts) { Label("Correspondance en danger et plan B", systemImage: "arrow.triangle.branch") }
+                    Toggle(isOn: $leaveReminder) { Label("Me prévenir quand partir à la gare", systemImage: "figure.walk.departure") }
+                        .onChange(of: leaveReminder) { _, on in if on { LeaveReminder.requestPermission() } }
+                    Toggle(isOn: $morningBrief) { Label("Résumé du matin les jours de train", systemImage: "sun.horizon") }
+                    if morningBrief {
+                        Picker(selection: $morningHour) {
+                            ForEach(5..<11) { Text("\($0) h").tag($0) }
+                        } label: { Label("Heure du résumé", systemImage: "clock") }
                     }
-                    Picker(selection: Binding(get: { UserDefaults.standard.string(forKey: "nextstop.theme") ?? AppTheme.gold.rawValue },
-                                              set: { UserDefaults.standard.set($0, forKey: "nextstop.theme") })) {
-                        ForEach(AppTheme.allCases) { Text($0.rawValue).tag($0.rawValue) }
-                    } label: { Label("Thème", systemImage: "paintpalette") }
-                    NavigationLink { Journey3DView() } label: {
-                        Label("Mes voyages en 3D", systemImage: "globe.europe.africa")
-                    }
-                    NavigationLink { BadgesView() } label: {
-                        Label("Badges et CO₂ évité", systemImage: "rosette")
-                    }
-                    NavigationLink { MaxPlannerView() } label: {
-                        Label("Places MAX JEUNE et alertes", systemImage: "ticket")
-                    }
-                    NavigationLink { TripSearchView() } label: {
-                        Label("Rechercher un trajet", systemImage: "magnifyingglass")
-                    }
-                    NavigationLink { PunctualityView() } label: {
-                        Label("Ponctualité d’un train", systemImage: "chart.line.uptrend.xyaxis")
-                    }
-                    NavigationLink { FollowedTrainsView() } label: {
-                        Label("Suivre le train d’un proche", systemImage: "person.2.wave.2")
-                    }
-                    NavigationLink { TravelStatsView() } label: {
-                        Label("Mes statistiques de voyage", systemImage: "chart.bar.xaxis")
-                    }
+                } header: { Text("Alertes") } footer: {
+                    Text("Le rappel de départ utilise votre position et le temps de trajet jusqu’à la gare, avec 15 min de marge.")
+                }
+                Section {
+                    Toggle(isOn: $autoOnboard) { Label("Ouvrir le suivi du trajet à bord", systemImage: "tram.fill") }
+                    Toggle(isOn: $lostItems) { Label("Rappel « as-tu bien tout pris ? »", systemImage: "bag") }
+                } header: { Text("À bord et sommeil") } footer: {
+                    Text("Le mode « Je dors » s’active sur chaque billet. Avec l’Apple Watch, le réveil se fait par vibrations : ouvre l’app NextStop sur la montre une fois pour l’armer.")
+                }
+                Section("Calendrier") {
                     Toggle(isOn: Binding(get: { calendarOn }, set: { on in
                         Task { calendarOn = await CalendarSync.setEnabled(on) }
                     })) { Label("Ajouter mes trajets au Calendrier", systemImage: "calendar.badge.plus") }
@@ -297,24 +309,15 @@ struct AccountView: View {
                         .onAppear { calendars = CalendarSync.writableCalendars() }
                         .onChange(of: calendarChoice) { _, id in CalendarSync.choice = id }
                     }
-                    Toggle(isOn: $autoOnboard) { Label("Ouvrir le suivi du trajet à bord", systemImage: "tram.fill") }
-                    Picker(selection: $arrivalMinutes) {
-                        Text("5 min").tag(5); Text("10 min").tag(10); Text("15 min").tag(15)
-                    } label: { Label("Rappel avant l’arrivée", systemImage: "bell.badge") }
-                    .onChange(of: arrivalMinutes) { _, _ in OllivRailServer.syncTrips(TrainLiveActivityManager.lastTickets) }
-                    Toggle(isOn: $stopAlerts) { Label("Alerte 5 min avant chaque arrêt", systemImage: "bell.badge") }
-                    Toggle(isOn: $lostItems) { Label("Rappel « as-tu bien tout pris ? »", systemImage: "bag") }
-                    Toggle(isOn: $morningBrief) { Label("Résumé du matin les jours de train", systemImage: "sun.horizon") }
-                    if morningBrief {
-                        Picker(selection: $morningHour) {
-                            ForEach(5..<11) { Text("\($0) h").tag($0) }
-                        } label: { Label("Heure du résumé", systemImage: "clock") }
-                    }
-                    Toggle(isOn: $leaveReminder) { Label("Me prévenir quand partir à la gare", systemImage: "figure.walk.departure") }
-                    Toggle(isOn: $bookingReminder) { Label("Me rappeler de réserver mes trajets habituels", systemImage: "ticket") }
-                        .onChange(of: leaveReminder) { _, on in if on { LeaveReminder.requestPermission() } }
-                } footer: {
-                    Text("Le rappel de départ utilise votre position et le temps de trajet jusqu’à la gare, avec 15 min de marge.")
+                }
+                Section("Apparence") {
+                    Picker(selection: Binding(get: { UserDefaults.standard.string(forKey: "nextstop.theme") ?? AppTheme.gold.rawValue },
+                                              set: { UserDefaults.standard.set($0, forKey: "nextstop.theme") })) {
+                        ForEach(AppTheme.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                    } label: { Label("Thème", systemImage: "paintpalette") }
+                }
+                Section("Assistance") {
+                    NavigationLink { DiagnosticView() } label: { Label("Diagnostic", systemImage: "stethoscope") }
                 }
                 Section {
                     PhoneLineCard(logo: "ClubGoldLogo", logoHeight: 56, title: nil, number: "0 808 808 330", dial: "0808808330",

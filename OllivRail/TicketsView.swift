@@ -298,6 +298,7 @@ struct TicketDetail: View {
                     ArrivalWeatherCard(ticket: ticket)
                     if ticket.hasBarcode && ticket.arrivalDate > Date() { AddTicketToWallet(ticket: ticket) }
                     TripExtrasCard(ticket: ticket)
+                    ConnectionCard(ticket: ticket)
                     TicketRailCards(ticket: ticket)
                     TicketPlusCards(ticket: ticket)
                     Button { trainDetails = true } label: {
@@ -1506,6 +1507,7 @@ struct TripExtrasCard: View {
     @State private var preparingMessage = false
     @State private var copied = false
     @State private var g30Done = false
+    @State private var g30Dossier = false
 
     private var dayText: String {
         let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR"); f.timeZone = TimeZone(identifier: "Europe/Paris")
@@ -1576,6 +1578,10 @@ struct TripExtrasCard: View {
                     Toggle(isOn: Binding(get: { g30Done }, set: { g30Done = $0; TripSummary.setG30Done(ticket.id, $0) })) {
                         Text("Demande faite (plus de rappels)").font(.caption)
                     }
+                    Button { g30Dossier = true } label: {
+                        Label("Préparer mon dossier G30", systemImage: "doc.text.fill").frame(maxWidth: .infinity)
+                    }.buttonStyle(.borderedProminent).tint(.orange).font(.subheadline.weight(.semibold))
+                    .sheet(isPresented: $g30Dossier) { G30DossierView(ticket: ticket, delay: delay) }
                     HStack(spacing: 10) {
                         Button {
                             UIPasteboard.general.string = "Train \(ticket.trainNumber) du \(dayText) · \(ticket.origin) → \(ticket.destination) · retard constaté à l’arrivée : \(delay) min"

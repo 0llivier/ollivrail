@@ -77,8 +77,11 @@ import WatchConnectivity
     }
 
     private static var lastFollowedCheck = Date.distantPast
+    /// Last time the trips were refreshed (diagnostic screen).
+    static var lastRunAt: Date?
     private static func run(_ tickets: [Ticket]) async {
         let now = Date()
+        lastRunAt = now
         // Every trip in its window gets its own Live Activity: with a
         // connection (Genève → Bellegarde, then Bellegarde → Paris) both legs
         // are shown at the same time. Duplicates of the same train count once.
@@ -96,7 +99,7 @@ import WatchConnectivity
         TripBackgroundKeeper.shared.update(active: !candidates.isEmpty)
         scheduleBackgroundRefresh()
         for ticket in candidates { await show(ticket, now: now) }
-        if !OllivRailServer.handlesAlerts { await ConnectionWatch.check(tickets, now: now) }
+        await ConnectionWatch.check(tickets, now: now, planBOnly: OllivRailServer.handlesAlerts)
         await TrafficWatch.check(tickets, now: now)
         await WeatherWatch.check(tickets, now: now)
         await MorningBrief.plan(tickets, now: now)
@@ -1040,35 +1043,36 @@ struct NextStopAlarmData: AlarmMetadata {}
 @MainActor enum ConnectionWatch {
     private static let key = "nextstop.connectionAlerts"
 
-    /// Two legs on the same station within 3 h: alert when the margin falls under 10 min, then when it is missed.
-    static func check(_ tickets: [Ticket], now: Date) async {
-        let sorted = tickets.filter { !$0.trainNumber.isEmpty }.sorted { $0.departure < $1.departure }
-        guard sorted.count > 1 else { return }
+    /// Connections between two legs: alert when the margin (walk included) gets tight, then when it is missed,
+    /// with the next trains to take instead (« Plan B »). When the server already sends the
+    /// connection alerts, only the Plan B is sent from here.
+    static func check(_ tickets: [Ticket], now: Date, planBOnly: Bool = false) async {
+        guard UserDefaults.standard.object(forKey: "nextstop.connectionAlerts.on") as? Bool ?? true else { return }
         var sent = UserDefaults.standard.dictionary(forKey: key) as? [String: Int] ?? [:]
-        for (first, second) in zip(sorted, sorted.dropFirst()) {
-            let gap = second.departure - first.arrival
-            guard gap > 0, gap < 3 * 3600, first.trainNumber != second.trainNumber else { continue }
-            let a = first.destination.searchKey, b = second.origin.searchKey
-            guard a.contains(b) || b.contains(a) else { continue }
+        for (first, second) in Connections.pairs(tickets) {
             // Only from 3 h before the first train until the second one leaves.
             guard now.timeIntervalSince1970 > first.departure - 3 * 3600, now.timeIntervalSince1970 < second.departure + 600 else { continue }
-            let leg1 = await TrainLiveActivityManager.liveState(for: first)
-            let leg2 = await TrainLiveActivityManager.liveState(for: second)
-            let arrival = leg1.arrival.addingTimeInterval(Double(leg1.delayMinutes) * 60)
-            let margin = Int(leg2.realDeparture.timeIntervalSince(arrival) / 60)
-            let level = margin < 0 ? 2 : (margin < 10 ? 1 : 0)
+            let s = await Connections.status(first, second)
             let id = first.id + ">" + second.id
-            guard level > (sent[id] ?? 0) else { continue }
-            sent[id] = level
+            guard s.level > (sent[id] ?? 0) else { continue }
+            sent[id] = s.level
+            let options = await Connections.alternatives(for: second, after: s.arrival.addingTimeInterval(Double(s.walk) * 60))
+            let planB = options.first.map { it in
+                "Plan B : \(it.legs.map(\.trainNo).joined(separator: " + ")) à \(it.departureTime), arrivée \(it.arrivalTime)."
+            }
+            if planBOnly && planB == nil { continue }
             let content = UNMutableNotificationContent()
-            content.title = level == 2 ? "❌ Correspondance manquée" : "⚠️ Correspondance menacée"
-            content.body = level == 2
-                ? "Arrivée à \(first.destination) à \(hhmm(arrival)), après le départ du train \(second.trainNumber) (\(hhmm(leg2.realDeparture)))."
-                : "Plus que \(margin) min pour prendre le train \(second.trainNumber) à \(second.origin) (départ \(hhmm(leg2.realDeparture))\(leg2.platform.map { ", voie " + $0 } ?? ""))."
+            content.title = s.level == 2 ? "❌ Correspondance manquée à \(second.origin)" : "⚠️ Correspondance trop juste à \(second.origin)"
+            var body = s.level == 2
+                ? (s.secondCancelled ? "Le train \(second.trainNumber) est supprimé."
+                   : "Arrivée à \(hhmm(s.arrival)), après le départ du \(second.trainNumber) (\(hhmm(s.departure))).")
+                : "Plus que \(max(0, s.margin)) min après \(s.walk) min de marche pour le \(second.trainNumber) (départ \(hhmm(s.departure))\(s.departurePlatform.map { ", voie " + $0 } ?? ""))."
+            if let planB { body += " " + planB }
+            content.body = body
             content.sound = .default
             content.interruptionLevel = .timeSensitive
             content.userInfo = ["ticketID": second.id]
-            try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop.connection." + id, content: content, trigger: nil))
+            try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "nextstop.connection." + id + (planBOnly ? ".b" : ""), content: content, trigger: nil))
         }
         UserDefaults.standard.set(sent, forKey: key)
     }
