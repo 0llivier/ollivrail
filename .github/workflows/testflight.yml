@@ -1,5 +1,6 @@
 # Compile OllivRail sur un Mac de GitHub et l'envoie sur TestFlight.
 # Se lance à chaque envoi sur main, ou à la main (onglet Actions).
+# Les tests de non-régression passent avant toute publication.
 name: TestFlight
 
 on:
@@ -36,6 +37,18 @@ jobs:
           [ -n "$XC" ] || { echo "::error::Aucun Xcode 27 sur ce Mac GitHub"; exit 1; }
           sudo xcode-select -s "$XC"
           xcodebuild -version
+
+      - name: Tests de non-régression (synchronisation des billets)
+        run: |
+          set -o pipefail
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)["devices"]
+          c = [x["udid"] for k, v in sorted(d.items()) if "iOS" in k for x in v if x["name"].startswith("iPhone")]
+          print(c[-1] if c else "")')
+          if [ -z "$UDID" ]; then echo "::warning::Aucun simulateur iPhone disponible : tests ignorés"; exit 0; fi
+          xcodebuild test -project "$PROJECT" -scheme NextStopTests -destination "id=$UDID" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | grep -E "error:|Test Case|Executed|TEST (SUCCEEDED|FAILED)|\*\* " | tail -200
 
       - name: Clé App Store Connect
         env:
