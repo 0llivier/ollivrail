@@ -1,14 +1,29 @@
 import SwiftUI
 import WatchConnectivity
+import WatchKit
 
 /// NextStop on Apple Watch: next train (time, platform, delay, coach and seat),
 /// on board the next stop and the trip progress, and the ticket's code for the gates.
 /// Everything comes from the iPhone through WatchConnectivity.
 @main
 struct NextStopWatchApp: App {
+    @WKApplicationDelegateAdaptor(WatchAppDelegate.self) private var delegate
     @StateObject private var model = WatchModel.shared
+    @Environment(\.scenePhase) private var phase
     var body: some Scene {
-        WindowGroup { WatchHome().environmentObject(model) }
+        WindowGroup { WatchHome().environmentObject(model).environmentObject(WakeAlarm.shared) }
+            .onChange(of: phase) { _, p in if p == .active { WakeAlarm.shared.rearm() } }
+            .backgroundTask(.watchConnectivity) {
+                // Context received while the app was not open: apply it (and arm the alarm).
+                await WatchModel.shared.drain()
+            }
+    }
+}
+
+/// The scheduled alarm session is handed back here when the system starts it.
+final class WatchAppDelegate: NSObject, WKApplicationDelegate {
+    func handle(_ extendedRuntimeSession: WKExtendedRuntimeSession) {
+        MainActor.assumeIsolated { WakeAlarm.shared.adopt(extendedRuntimeSession) }
     }
 }
 
@@ -51,6 +66,19 @@ struct WatchTrip: Codable, Equatable {
         }
         if let code = context["code"] as? Data { barcode = code; UserDefaults.standard.set(code, forKey: codeKey) }
         else if context["code"] != nil { barcode = nil; UserDefaults.standard.removeObject(forKey: codeKey) }
+        if let wake = context["wake"] as? Double {
+            WakeAlarm.shared.set(arrival: wake > 0 ? Date(timeIntervalSinceReferenceDate: wake) : nil,
+                                 stop: context["wakeStop"] as? String ?? trip?.destination ?? "")
+        }
+    }
+    /// Waits for pending WatchConnectivity content (background refresh task).
+    func drain() async {
+        let session = WCSession.default
+        if session.activationState != .activated { session.delegate = self; session.activate() }
+        for _ in 0..<20 where session.activationState != .activated || session.hasContentPending {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        if !session.receivedApplicationContext.isEmpty { apply(session.receivedApplicationContext) }
     }
     nonisolated func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState, error: Error?) {
         let context = session.receivedApplicationContext
@@ -62,6 +90,148 @@ struct WatchTrip: Codable, Equatable {
 }
 
 private let gold = Color(red: 0.90, green: 0.76, blue: 0.48)
+
+// MARK: - Réveil haptique « Je dors »
+
+/// Silent smart alarm: at −10 min the watch taps, more and more firmly,
+/// then at −5 min a strong, fast pattern until dismissed. Haptics only
+/// when the watch is in silent mode.
+@MainActor final class WakeAlarm: NSObject, ObservableObject, WKExtendedRuntimeSessionDelegate {
+    static let shared = WakeAlarm()
+    @Published private(set) var arrival: Date?
+    @Published private(set) var stop = ""
+    @Published private(set) var armed = false
+    private var session: WKExtendedRuntimeSession?
+    private final class Counter { var n = 0 }
+    private var strongTimer: DispatchWorkItem?
+    private var endTimer: DispatchWorkItem?
+    private let arrivalKey = "nextstop.watch.wake", stopKey = "nextstop.watch.wakeStop", armedKey = "nextstop.watch.armedFor"
+
+    override init() {
+        super.init()
+        let saved = UserDefaults.standard.double(forKey: arrivalKey)
+        if saved > 0 { arrival = Date(timeIntervalSinceReferenceDate: saved) }
+        stop = UserDefaults.standard.string(forKey: stopKey) ?? ""
+    }
+
+    func set(arrival newArrival: Date?, stop newStop: String) {
+        stop = newStop
+        UserDefaults.standard.set(newStop, forKey: stopKey)
+        let changed = (newArrival.map { a in arrival.map { abs($0.timeIntervalSince(a)) >= 30 } ?? true }) ?? (arrival != nil)
+        arrival = newArrival
+        UserDefaults.standard.set(newArrival?.timeIntervalSinceReferenceDate ?? 0, forKey: arrivalKey)
+        if changed || !armed { rearm() }
+    }
+
+    /// (Re)schedules the session for −10 min. A running alarm is kept and only re-timed.
+    func rearm() {
+        guard let arrival, arrival > Date().addingTimeInterval(60) else {
+            if session?.state != .running { session?.invalidate(); session = nil }
+            armed = false; report(); return
+        }
+        if let s = session, s.state == .running { planTimers(); return }
+        // After a relaunch, a session scheduled earlier for this same arrival is still valid.
+        let armedFor = UserDefaults.standard.double(forKey: armedKey)
+        if session == nil, armedFor > 0, abs(Date(timeIntervalSinceReferenceDate: armedFor).timeIntervalSince(arrival)) < 30,
+           arrival.addingTimeInterval(-10 * 60) > Date() {
+            armed = true; report(); return
+        }
+        session?.invalidate()
+        let start = max(Date().addingTimeInterval(2), arrival.addingTimeInterval(-10 * 60))
+        guard start.timeIntervalSinceNow < 36 * 3600 else { armed = false; report(); return }
+        let s = WKExtendedRuntimeSession()
+        s.delegate = self
+        session = s
+        s.start(at: start)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.session === s else { return }
+            self.armed = s.state == .scheduled || s.state == .running
+            if self.armed { UserDefaults.standard.set(arrival.timeIntervalSinceReferenceDate, forKey: self.armedKey) }
+            self.report()
+        }
+    }
+
+    func adopt(_ s: WKExtendedRuntimeSession) {
+        session = s
+        s.delegate = self
+    }
+
+    func cancel() { session?.invalidate(); session = nil; arrival = nil; armed = false
+        UserDefaults.standard.set(0.0, forKey: arrivalKey); report() }
+
+    /// Tells the iPhone, so its own notifications stay silent only when the watch will wake you.
+    private func report() {
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        WCSession.default.transferUserInfo(["wakeArmed": armed ? (arrival?.timeIntervalSinceReferenceDate ?? 0) : 0])
+    }
+
+    private func planTimers() {
+        strongTimer?.cancel(); endTimer?.cancel()
+        guard let arrival else { return }
+        let strong = DispatchWorkItem { [weak self] in self?.ring(strong: true) }
+        let end = DispatchWorkItem { [weak self] in self?.session?.invalidate() }
+        strongTimer = strong; endTimer = end
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, arrival.addingTimeInterval(-5 * 60).timeIntervalSinceNow), execute: strong)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(60, arrival.addingTimeInterval(3 * 60).timeIntervalSinceNow), execute: end)
+    }
+
+    private func ring(strong: Bool) {
+        guard let session, session.state == .running else { return }
+        let counter = Counter()
+        if strong {
+            session.notifyUser(hapticType: .notification) { type in
+                counter.n += 1; let n = counter.n
+                type.pointee = n % 2 == 0 ? .failure : .notification
+                return 1.2
+            }
+        } else {
+            // Gentle at first, then firmer and closer together.
+            session.notifyUser(hapticType: .click) { type in
+                counter.n += 1; let n = counter.n
+                type.pointee = n < 4 ? .click : (n < 8 ? .directionUp : (n < 14 ? .retry : .notification))
+                return n < 4 ? 5 : (n < 8 ? 3.5 : 2)
+            }
+        }
+    }
+
+    nonisolated func extendedRuntimeSessionDidStart(_ extendedRuntimeSession: WKExtendedRuntimeSession) {
+        Task { @MainActor in
+            self.planTimers()
+            // Started late (less than 5 min left): go straight to the strong pattern.
+            if let a = self.arrival, a.timeIntervalSinceNow <= 5 * 60 { self.ring(strong: true) } else { self.ring(strong: false) }
+        }
+    }
+    nonisolated func extendedRuntimeSessionWillExpire(_ extendedRuntimeSession: WKExtendedRuntimeSession) {}
+    nonisolated func extendedRuntimeSession(_ extendedRuntimeSession: WKExtendedRuntimeSession,
+                                            didInvalidateWith reason: WKExtendedRuntimeSessionInvalidationReason, error: Error?) {
+        Task { @MainActor in
+            guard self.session === extendedRuntimeSession else { return }
+            self.strongTimer?.cancel(); self.endTimer?.cancel()
+            self.session = nil
+            // .sessionInProgress: an earlier scheduled session will still ring.
+            if reason == .error { self.armed = false; self.report() }
+            if let a = self.arrival, a < Date() { self.armed = false; self.report() }
+        }
+    }
+}
+
+/// Status row on the watch: armed or not, with a manual arm button.
+struct WakeRow: View {
+    @EnvironmentObject var alarm: WakeAlarm
+    var body: some View {
+        if let a = alarm.arrival, a > Date() {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(alarm.armed ? "Réveil armé" : "Réveil non armé", systemImage: alarm.armed ? "bed.double.fill" : "exclamationmark.triangle")
+                    .font(.caption.bold()).foregroundStyle(alarm.armed ? gold : .orange)
+                Text("Vibrations à \(hhmm(a.addingTimeInterval(-600))) puis \(hhmm(a.addingTimeInterval(-300))), plus fortes à −5 min.")
+                    .font(.caption2).foregroundStyle(.secondary)
+                if !alarm.armed { Button("Armer le réveil") { alarm.rearm() }.tint(gold) }
+                Text("Active le mode silencieux pour ne rien entendre.").font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(.top, 6)
+        }
+    }
+}
 
 private func hhmm(_ date: Date) -> String {
     let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR")
@@ -77,6 +247,7 @@ struct WatchHome: View {
                 ScrollView {
                     if let t = model.trip, t.arrival.addingTimeInterval(Double(t.arrivalDelay ?? t.delay) * 60) > context.date.addingTimeInterval(-600) {
                         TripView(trip: t, now: context.date)
+                        WakeRow()
                         if model.barcode != nil {
                             NavigationLink { CodeView() } label: { Label("Mon billet", systemImage: "qrcode") }
                                 .tint(gold).padding(.top, 6)
