@@ -205,7 +205,7 @@ struct LastMileCard: View {
     let station: String
     @AppStorage("nextstop.lastMile.address") private var address = ""
     @State private var draft = ""
-    @State private var transit: MKETAResponse?
+    @State private var transit: MKDirections.ETAResponse?
     @State private var walking: TimeInterval?
     @State private var target: CLLocationCoordinate2D?
     @State private var origin: CLLocationCoordinate2D?
