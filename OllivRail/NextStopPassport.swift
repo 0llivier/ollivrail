@@ -185,8 +185,8 @@ struct StationStamp: View {
         return Double(h % 360) / 360
     }
     private var short: String {
-        let words = station.name.replacingOccurrences(of: "-", with: " ").split(separator: " ").filter { $0.count > 2 }
-        return String(words.first ?? Substring(station.name)).uppercased()
+        let words = station.name.replacingOccurrences(of: "-", with: " ").components(separatedBy: " ").filter { $0.count > 2 }
+        return (words.first ?? station.name).uppercased()
     }
     private var year: String { String(Calendar.current.component(.year, from: station.firstVisit)) }
     var body: some View {
