@@ -1,0 +1,36 @@
+# Une seule fois : renomme les dossiers du dépôt en NextStop et applique les textes renommés.
+name: Restructure NextStop
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  restructure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Renommer
+        run: |
+          set -e
+          AT=@
+          git config user.name "NextStop"
+          git config user.email "github-actions[bot]${AT}users.noreply.github.com"
+          [ -d OllivRail ] || { echo "Déjà fait"; exit 0; }
+          git mv OllivRail/OllivRailApp.swift OllivRail/NextStopApp.swift
+          git mv OllivRail/OllivRailServer.swift OllivRail/NextStopServer.swift
+          git mv OllivRail/OllivRail.entitlements OllivRail/NextStop.entitlements
+          git mv OllivRailLive/OllivRailLive.entitlements OllivRailLive/NextStopLive.entitlements
+          git mv OllivRailLive/OllivRailLiveActivity.swift OllivRailLive/NextStopLiveActivity.swift
+          git mv OllivRail.xcodeproj/xcshareddata/xcschemes/OllivRail.xcscheme OllivRail.xcodeproj/xcshareddata/xcschemes/NextStop.xcscheme
+          git mv Design/OllivRail-icon.svg Design/NextStop-icon.svg
+          git mv Design/OllivRail-wordmark.svg Design/NextStop-wordmark.svg
+          git mv OllivRail NextStop
+          git mv OllivRailLive NextStopLive
+          git mv OllivRailWatch NextStopWatch
+          git mv OllivRailTests NextStopTests
+          git mv OllivRail.xcodeproj NextStop.xcodeproj
+          unzip -o -q nextstop-text.zip
+          git rm -q --cached nextstop-text.zip || true
+          rm -f nextstop-text.zip
+          git add -A
+          git commit -q -m "Renommage complet en NextStop"
+          git push
