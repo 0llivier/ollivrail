@@ -17,6 +17,9 @@ final class TicketSyncStoreTests: XCTestCase {
 
     private func store() -> TicketSyncStore { TicketSyncStore(directory: dir, legacyDirectory: nil) }
 
+    /// Response times: valid dates in the past (the store rejects anything before 2000 or in the future).
+    private func at(_ n: Double) -> Date { Date(timeIntervalSince1970: 1_700_000_000 + n) }
+    private let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
     private let day: Double = 2_000_000_000 // 18 May 2033, in the future and after the history floor
     private func ticket(train: String = "6617", dep: Double? = nil, passenger: String = "OLLIVIER", coach: String = "5",
                         seat: String = "42", fare: String = "Tarif Agent", barcode: String = "", conditions: String = "") -> Ticket {
@@ -35,15 +38,15 @@ final class TicketSyncStoreTests: XCTestCase {
 
     func testSameBookingIsUpdatedNotDuplicated() throws {
         let s = store()
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 100), tickets: [sync(ticket(seat: "42"))])
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 200), tickets: [sync(ticket(seat: "61"))])
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(100), tickets: [sync(ticket(seat: "42"))])
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(200), tickets: [sync(ticket(seat: "61"))])
         XCTAssertEqual(shown(s).count, 1)
         XCTAssertEqual(shown(s).first?.seat, "61")
     }
 
     func testExchangeReplacesOldSegment() throws {
         let s = store()
-        let t0 = Date(timeIntervalSince1970: 100), t1 = Date(timeIntervalSince1970: 200)
+        let t0 = at(100), t1 = at(200)
         try s.applyPartial(providerID: "sncfConnect", fetchedAt: t0, tickets: [sync(item: "OLD", ticket(train: "6617"))])
         let fresh = [sync(item: "NEW", ticket(train: "6621", dep: day + 3600), at: t1)]
         try s.applyPartial(providerID: "sncfConnect", fetchedAt: t1, tickets: fresh)
@@ -56,39 +59,39 @@ final class TicketSyncStoreTests: XCTestCase {
 
     func testCancellationHidesBookingWithoutDeletingIt() throws {
         let s = store()
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 100), tickets: [sync(ticket())])
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 200), tickets: [sync(status: .cancelled, ticket())])
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(100), tickets: [sync(ticket())])
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(200), tickets: [sync(status: .cancelled, ticket())])
         XCTAssertTrue(shown(s).isEmpty)
         XCTAssertEqual(s.currentTickets.first?.status, .cancelled)
     }
 
     func testOlderResponseDoesNotOverwriteNewerOne() throws {
         let s = store()
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 200), tickets: [sync(status: .cancelled, ticket())])
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 100), tickets: [sync(ticket())])
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(200), tickets: [sync(status: .cancelled, ticket())])
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(100), tickets: [sync(ticket())])
         XCTAssertEqual(s.currentTickets.first?.status, .cancelled)
     }
 
     func testIncompleteOrUnconfirmedEmptyResponsesAreRejected() throws {
         let s = store()
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 100), tickets: [sync(ticket())])
-        XCTAssertThrowsError(try s.apply(TicketSyncSnapshot(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 200),
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(100), tickets: [sync(ticket())])
+        XCTAssertThrowsError(try s.apply(TicketSyncSnapshot(providerID: "sncfConnect", fetchedAt: at(200),
                                                             tickets: [], isComplete: false)))
-        XCTAssertThrowsError(try s.apply(TicketSyncSnapshot(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 200),
+        XCTAssertThrowsError(try s.apply(TicketSyncSnapshot(providerID: "sncfConnect", fetchedAt: at(200),
                                                             tickets: [], isComplete: true, emptyConfirmed: false)))
         XCTAssertEqual(shown(s).count, 1, "les billets précédents sont conservés")
     }
 
     func testMissingCodeDoesNotEraseKnownCode() throws {
         let s = store()
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 100), tickets: [sync(ticket(barcode: "QUJD"))])
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 200), tickets: [sync(ticket(barcode: ""))])
-        XCTAssertEqual(shown(s).first?.barcodePNG, "QUJD")
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(100), tickets: [sync(ticket(barcode: png))])
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(200), tickets: [sync(ticket(barcode: ""))])
+        XCTAssertEqual(shown(s).first?.barcodePNG, png)
     }
 
     func testTwoTravellersOnSameTrainStaySeparate() throws {
         let s = store()
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 100), tickets: [
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(100), tickets: [
             sync(item: "A", ticket(passenger: "OLLIVIER", seat: "42")),
             sync(item: "B", ticket(passenger: "INVITE", seat: "43")),
         ])
@@ -98,29 +101,29 @@ final class TicketSyncStoreTests: XCTestCase {
 
     func testSameTrainInTwoAccountsIsShownOnce() throws {
         let s = store()
-        try s.applyPartial(providerID: "maxJeune", fetchedAt: Date(timeIntervalSince1970: 100),
+        try s.applyPartial(providerID: "maxJeune", fetchedAt: at(100),
                            tickets: [sync(provider: "maxJeune", res: "M1", item: "1", ticket(fare: "MAX JEUNE"))])
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 100),
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(100),
                            tickets: [sync(res: "C1", item: "1", ticket(fare: "MAX JEUNE"))])
         XCTAssertEqual(shown(s).count, 1)
     }
 
     func testMaxCancellationHidesConnectCopy() throws {
         let s = store()
-        try s.applyPartial(providerID: "maxJeune", fetchedAt: Date(timeIntervalSince1970: 200),
+        try s.applyPartial(providerID: "maxJeune", fetchedAt: at(200),
                            tickets: [sync(provider: "maxJeune", res: "M1", item: "1", status: .cancelled, ticket(fare: "MAX JEUNE"))])
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 100),
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(100),
                            tickets: [sync(res: "C1", item: "1", ticket(fare: "MAX JEUNE"))])
         XCTAssertTrue(shown(s).isEmpty)
     }
 
     func testListReconciliationMarksMissingAsRemovedButKeepsThem() throws {
         let s = store()
-        try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 100), tickets: [
+        try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(100), tickets: [
             sync(res: "R1", item: "1", ticket(train: "6617")),
             sync(res: "R2", item: "1", ticket(train: "6621", dep: day + 3600)),
         ])
-        try s.reconcileSNCFList(present: ["R1"], filter: "ALL", observedAt: Date(timeIntervalSince1970: 200))
+        try s.reconcileSNCFList(present: ["R1"], filter: "ALL", observedAt: at(200))
         XCTAssertEqual(shown(s).map(\.trainNumber), ["6617"])
         XCTAssertEqual(s.currentTickets.count, 2)
     }
@@ -128,7 +131,7 @@ final class TicketSyncStoreTests: XCTestCase {
     func testDataSurvivesReopening() throws {
         do {
             let s = store()
-            try s.applyPartial(providerID: "sncfConnect", fetchedAt: Date(timeIntervalSince1970: 100), tickets: [sync(ticket(seat: "77"))])
+            try s.applyPartial(providerID: "sncfConnect", fetchedAt: at(100), tickets: [sync(ticket(seat: "77"))])
         }
         let reopened = store()
         XCTAssertNil(reopened.startupError)
